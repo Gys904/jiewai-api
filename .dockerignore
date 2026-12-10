@@ -4,6 +4,7 @@
 .mcp.json
 frontend
 new-api-main
+TokenRouter-main
 web/jiewai/.heroui-docs
 **/node_modules
 web/build
@@ -11,6 +12,7 @@ web/*/build
 **/.env
 **/.env.*
 !.env.example
+docker-compose.baota.yml
 data
 logs
 upload

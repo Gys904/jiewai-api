@@ -22,6 +22,7 @@ temp
 # Local references and agent configuration
 /frontend/
 /new-api-main/
+/TokenRouter-main/
 /.claude/
 /.mcp.json
 /web/jiewai/.heroui-docs/
