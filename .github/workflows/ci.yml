@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Build the embedded frontend
+        run: |
+          npm install --global pnpm@12.25.1
+          sh web/build.sh
+
+      - name: Test frontend version and amount handling
+        run: node --test web/jiewai/src/lib/systemUpdate.test.mjs web/jiewai/src/lib/amount.test.mjs
+
+      - uses: actions/setup-go@v4
+        with:
+          go-version: ^1.22
+
+      - name: Test the backend
+        run: go test ./...
+
+      - name: Verify the application version
+        run: |
+          go build -o "$RUNNER_TEMP/jiewai-api" .
+          test "$("$RUNNER_TEMP/jiewai-api" --version)" = "$(cat VERSION)"

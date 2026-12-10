@@ -1,0 +1,19 @@
+# File path: /etc/systemd/system/jiewai-api.service
+# sudo systemctl daemon-reload
+# sudo systemctl start jiewai-api.service
+# sudo systemctl enable jiewai-api.service
+# sudo systemctl status jiewai-api.service
+[Unit]
+Description=Jiewai API Service
+After=network.target
+
+[Service]
+# 按部署实际情况调整用户、路径和端口
+User=ubuntu
+WorkingDirectory=/path/to/jiewai-api
+ExecStart=/path/to/jiewai-api/jiewai-api --port 3000 --log-dir /path/to/jiewai-api/logs
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

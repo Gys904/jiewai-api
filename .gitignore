@@ -1,0 +1,27 @@
+.idea
+.vscode
+upload
+*.exe
+*.db
+build
+*.db-journal
+logs
+data
+/web/node_modules
+cmd.md
+.env
+.env.*
+!.env.example
+*.db-wal
+*.db-shm
+*.log
+/jiewai-api
+temp
+.DS_Store
+
+# Local references and agent configuration
+/frontend/
+/new-api-main/
+/.claude/
+/.mcp.json
+/web/jiewai/.heroui-docs/

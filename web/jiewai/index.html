@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="color-scheme" content="dark light" />
+    <script>
+      {
+        // Apply the saved preference before the application CSS loads.
+        let preference = 'system';
+        try {
+          const stored = localStorage.getItem('jiewai.theme');
+          if (stored === 'dark' || stored === 'light') preference = stored;
+        } catch {
+          // Storage is optional.
+        }
+        const scheme = preference === 'system'
+          ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+          : preference;
+        const root = document.documentElement;
+        root.dataset.theme = scheme;
+        root.style.colorScheme = scheme;
+      }
+    </script>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Jiewai API</title>
+  </head>
+  <body class="bg-background text-foreground">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

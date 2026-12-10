@@ -1,0 +1,154 @@
+@import "tailwindcss";
+@import "@heroui/styles";
+
+/* 危险色沿用 HeroUI 的浅色和深色默认值。 */
+:root[data-theme='light'],
+:root[data-theme='dark'] {
+  --accent: oklch(76.97% 0.2124 148.67);
+  --accent-foreground: oklch(15% 0 0);
+  --focus: var(--accent);
+  --radius: 0.25rem;
+  --field-radius: 0.5rem;
+  --field-border-width: 1px;
+  --field-border: var(--border);
+  --field-foreground: var(--foreground);
+  --field-placeholder: var(--muted);
+  --overlay-foreground: var(--foreground);
+  --segment-foreground: var(--foreground);
+  --surface-foreground: var(--foreground);
+  --surface-secondary-foreground: var(--foreground);
+  --surface-tertiary-foreground: var(--foreground);
+  --success: oklch(73.29% 0.1943 138.19);
+  --success-foreground: oklch(21.03% 0 0);
+}
+
+:root[data-theme='light'] {
+  --background: oklch(97.02% 0 0);
+  --border: oklch(90.00% 0 0);
+  --default: oklch(94.00% 0 0);
+  --default-foreground: oklch(21.03% 0 0);
+  --field-background: oklch(100.00% 0 0);
+  --foreground: oklch(21.03% 0 0);
+  --muted: oklch(55.17% 0 0);
+  --overlay: oklch(100.00% 0 0);
+  --scrollbar-thumb: oklch(87.10% 0 0);
+  --segment: oklch(100.00% 0 0);
+  --separator: oklch(92.00% 0 0);
+  --surface: oklch(100.00% 0 0);
+  --surface-secondary: oklch(95.24% 0 0);
+  --surface-tertiary: oklch(93.73% 0 0);
+  --warning: oklch(78.19% 0.1591 59.71);
+  --warning-foreground: oklch(21.03% 0 0);
+
+  --chart-1: #1643ca;
+  --chart-2: #c52472;
+  --chart-3: #b16b04;
+  --chart-4: #087154;
+  --chart-5: #007f9a;
+  --chart-other: #484848;
+}
+
+:root[data-theme='dark'] {
+  --background: oklch(12.00% 0 0);
+  --border: oklch(28.00% 0 0);
+  --default: oklch(27.40% 0 0);
+  --default-foreground: oklch(99.11% 0 0);
+  --field-background: var(--surface-secondary);
+  --foreground: oklch(99.11% 0 0);
+  --muted: oklch(70.50% 0 0);
+  --overlay: oklch(21.03% 0 0);
+  --scrollbar-thumb: oklch(70.50% 0 0);
+  --segment: oklch(39.64% 0 0);
+  --separator: oklch(25.00% 0 0);
+  --surface: oklch(21.03% 0 0);
+  --surface-secondary: oklch(25.70% 0 0);
+  --surface-tertiary: oklch(27.21% 0 0);
+  --warning: oklch(82.03% 0.1394 63.72);
+  --warning-foreground: oklch(21.03% 0 0);
+  --accent-soft: var(--default);
+  --accent-soft-hover: var(--default-hover);
+  --accent-soft-foreground: var(--accent);
+
+  --chart-1: #60a5fa;
+  --chart-2: #f87171;
+  --chart-3: #fbbf24;
+  --chart-4: #34d399;
+  --chart-5: #22d3ee;
+  --chart-other: #94a3b8;
+}
+
+@layer components {
+  .search-field__input::placeholder {
+    color: var(--field-placeholder);
+  }
+
+  .rich-content :where(table) {
+    @apply w-full overflow-clip border-separate border-spacing-0 border border-border bg-surface text-sm;
+    border-radius: min(32px, calc(var(--radius) * 2.5));
+  }
+
+  .rich-content :where(th) {
+    @apply bg-surface-secondary px-4 py-2.5 text-start text-xs font-medium text-muted;
+  }
+
+  .rich-content :where(td) {
+    @apply border-b border-separator px-4 py-3 align-middle;
+  }
+
+  .rich-content :where(tr:last-child td) {
+    @apply border-b-0;
+  }
+
+  .auth-panel .textfield {
+    position: relative;
+  }
+
+  .auth-panel .textfield > .label {
+    position: absolute;
+    z-index: 1;
+    inset-block-start: 0.5rem;
+    inset-inline-start: 0.75rem;
+    font-size: 0.75rem;
+    line-height: 1rem;
+  }
+
+  .auth-panel .textfield > .input,
+  .auth-panel .textfield > .input-group {
+    block-size: 3.5rem;
+  }
+
+  .auth-panel .textfield > .input,
+  .auth-panel .input-group__input {
+    padding-block: 1.5rem 0.375rem;
+  }
+
+  .auth-panel .input-group__suffix {
+    padding-block-start: 0.5rem;
+  }
+
+  .auth-panel .button:not(.button--icon-only) {
+    @apply rounded-field;
+  }
+
+  .auth-providers {
+    @apply flex flex-wrap gap-2;
+  }
+
+  .auth-providers > button {
+    /* Leave room for the icon and label, with at most four buttons per row. */
+    flex: 1 1 max(5.5rem, calc((100% - var(--spacing) * 6) / 4));
+    @apply h-auto min-h-11 min-w-0 gap-1.5 px-1 py-2 leading-tight whitespace-nowrap;
+  }
+
+  .toast-region--top {
+    width: min(26rem, calc(100% - 2rem));
+    min-width: 0;
+  }
+
+  .toast-region--top .toast {
+    margin-inline: auto;
+    width: max-content;
+    min-width: min(12.5rem, 100%);
+    max-width: 100%;
+  }
+}

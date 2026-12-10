@@ -1,0 +1,48 @@
+services:
+  jiewai-api:
+    build: .
+    container_name: jiewai-api
+    restart: always
+    command: --log-dir /app/logs
+    ports:
+      - "3000:3000"
+    volumes:
+      - "${JIEWAI_DATA_DIR:-./data/jiewai-api}:/data"
+      - ./logs:/app/logs
+    environment:
+      - "SQL_DSN=${SQL_DSN-jiewai_api:jiewai_db_password@tcp(db:3306)/jiewai_api}"  # 显式设为空值时使用 SQLite
+      - "SQLITE_PATH=${SQLITE_PATH:-}"
+      - REDIS_CONN_STRING=redis://redis
+      - SESSION_SECRET=random_string  # 修改为随机字符串
+      - TZ=Asia/Shanghai
+#      - NODE_TYPE=slave  # 多机部署时从节点取消注释该行
+#      - SYNC_FREQUENCY=60  # 需要定期从数据库加载数据时取消注释该行
+#      - FRONTEND_BASE_URL=https://api.example.com  # 多机部署时从节点取消注释该行
+    depends_on:
+      - redis
+      - db
+    healthcheck:
+      test: [ "CMD-SHELL", "wget -q -O - http://127.0.0.1:3000/api/status | grep -Eq '\"success\"[[:space:]]*:[[:space:]]*true'" ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  redis:
+    image: "${REGISTRY:-docker.io}/redis:latest"
+    container_name: redis
+    restart: always
+
+  db:
+    image: "${REGISTRY:-docker.io}/mysql:8.2.0"
+    restart: always
+    container_name: mysql
+    volumes:
+      - ./data/mysql:/var/lib/mysql  # 挂载目录，持久化存储
+    ports:
+      - '3306:3306'
+    environment:
+      TZ: Asia/Shanghai   # 设置时区
+      MYSQL_ROOT_PASSWORD: 'jiewai_root_password'  # 设置 root 用户的密码
+      MYSQL_USER: jiewai_api  # 创建专用用户
+      MYSQL_PASSWORD: 'jiewai_db_password'  # 设置专用用户密码
+      MYSQL_DATABASE: jiewai_api  # 自动创建数据库
