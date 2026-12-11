@@ -251,7 +251,7 @@ function UserFormError({ message, onClose, onRetry }: { message: string; onClose
   const { t } = useTranslation()
   return (
     <UserFormDialog title={t('编辑用户')} onClose={onClose}>
-      <Modal.Body><AdminNotice status='danger'>{message}</AdminNotice></Modal.Body>
+      <Modal.Body><AdminNotice>{message}</AdminNotice></Modal.Body>
       <Modal.Footer className='shrink-0'>
         <Button variant='tertiary' onPress={onClose}>{t('关闭')}</Button>
         {onRetry && <Button variant='outline' onPress={onRetry}>{t('重试')}</Button>}

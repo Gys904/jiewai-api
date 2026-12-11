@@ -1,6 +1,7 @@
 package model
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 
 	"gorm.io/gorm"
@@ -23,6 +25,7 @@ const (
 	modelPricesOption      = "ModelPrices"
 	modelTokenPricesOption = "ModelTokenPrices"
 	TokensPerMillion       = 1_000_000
+	maxContextInputTokens  = 1<<53 - 1 // JavaScript's largest safe integer.
 )
 
 var (
@@ -58,23 +61,57 @@ type TokenPrices struct {
 	Fast         *FastPrices  `json:"fast,omitempty"`
 }
 
+type ContextPriceTier struct {
+	MinInputTokens int64        `json:"min_input_tokens"`
+	InputPrice     *float64     `json:"input_price,omitempty"`
+	OutputPrice    *float64     `json:"output_price,omitempty"`
+	Cache          *CachePrices `json:"cache,omitempty"`
+	Fast           *FastPrices  `json:"fast,omitempty"`
+}
+
+func (tier *ContextPriceTier) UnmarshalJSON(data []byte) error {
+	type tierFields ContextPriceTier
+	var input struct {
+		tierFields
+		Fast *struct {
+			InputPrice  *float64     `json:"input_price"`
+			OutputPrice *float64     `json:"output_price"`
+			Cache       *CachePrices `json:"cache"`
+		} `json:"fast"`
+	}
+	// Interval overrides are token rates. Reject unknown fields, including a
+	// request_price field in either the interval itself or its Fast prices.
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&input); err != nil {
+		return err
+	}
+	if fast := input.Fast; fast != nil {
+		input.tierFields.Fast = &FastPrices{InputPrice: fast.InputPrice, OutputPrice: fast.OutputPrice, Cache: fast.Cache}
+	}
+	*tier = ContextPriceTier(input.tierFields)
+	return nil
+}
+
 type ModelPriceRates struct {
 	TokenPrices
-	ImagePrice         *float64 `json:"image_price,omitempty"`
-	SpeechPrice        *float64 `json:"speech_price,omitempty"`
-	TranscriptionPrice *float64 `json:"transcription_price,omitempty"`
-	TranslationPrice   *float64 `json:"translation_price,omitempty"`
+	ImagePrice         *float64           `json:"image_price,omitempty"`
+	SpeechPrice        *float64           `json:"speech_price,omitempty"`
+	TranscriptionPrice *float64           `json:"transcription_price,omitempty"`
+	TranslationPrice   *float64           `json:"translation_price,omitempty"`
+	ContextTiers       []ContextPriceTier `json:"context_tiers,omitempty"`
 }
 
 type ModelPrice struct {
-	ModelName            string `json:"model_name"`
-	ChannelType          int    `json:"channel_type"`
-	CacheType            string `json:"cache_type,omitempty"`
-	SupportsRequestPrice bool   `json:"supports_request_price,omitempty"`
-	SupportsFastPrice    bool   `json:"supports_fast_price,omitempty"`
-	FastEnabled          bool   `json:"fast_enabled,omitempty"`
-	DefaultPriceType     string `json:"default_price_type,omitempty"`
-	Version              string `json:"version,omitempty"`
+	ModelName              string `json:"model_name"`
+	ChannelType            int    `json:"channel_type"`
+	CacheType              string `json:"cache_type,omitempty"`
+	SupportsRequestPrice   bool   `json:"supports_request_price,omitempty"`
+	SupportsFastPrice      bool   `json:"supports_fast_price,omitempty"`
+	SupportsContextPricing bool   `json:"supports_context_pricing,omitempty"`
+	FastEnabled            bool   `json:"fast_enabled,omitempty"`
+	DefaultPriceType       string `json:"default_price_type,omitempty"`
+	Version                string `json:"version,omitempty"`
 	ModelPriceRates
 }
 
@@ -110,9 +147,62 @@ func (prices TokenPrices) valid() bool {
 		validOptionalPrices(fast.InputPrice, fast.OutputPrice) && fast.Cache.valid()
 }
 
-func (prices ModelPriceRates) valid() bool {
-	return prices != (ModelPriceRates{}) && prices.TokenPrices.valid() &&
+func (prices *CachePrices) supported(cacheType string) bool {
+	return prices == nil || cacheType != "" &&
+		(cacheType != channeltype.CachePricingRead || prices.WritePrice == nil && prices.LongWritePrice == nil)
+}
+
+func (prices *FastPrices) supported(fastSupported bool, cacheType string) bool {
+	return prices == nil || fastSupported && prices.Cache.supported(cacheType)
+}
+
+func validContextTiers(tiers []ContextPriceTier) bool {
+	var previousMin int64
+	for _, tier := range tiers {
+		if tier.MinInputTokens <= previousMin || tier.MinInputTokens > maxContextInputTokens ||
+			!validOptionalPrices(tier.InputPrice, tier.OutputPrice) || !tier.Cache.valid() {
+			return false
+		}
+		if fast := tier.Fast; fast != nil && (fast.RequestPrice != nil ||
+			!validOptionalPrices(fast.InputPrice, fast.OutputPrice) || !fast.Cache.valid()) {
+			return false
+		}
+		previousMin = tier.MinInputTokens
+	}
+	return true
+}
+
+func supportsContextTiers(tiers []ContextPriceTier, channelType int, modelName string) bool {
+	if len(tiers) == 0 {
+		return true
+	}
+	if !channeltype.SupportsContextPricing(channelType) {
+		return false
+	}
+	cacheType := channeltype.CachePricingType(channelType, modelName)
+	fastSupported := channeltype.SupportsFastPricing(channelType)
+	for _, tier := range tiers {
+		if !tier.Cache.supported(cacheType) || !tier.Fast.supported(fastSupported, cacheType) {
+			return false
+		}
+	}
+	return true
+}
+
+func (prices ModelPriceRates) hasBasePrices() bool {
+	return prices.TokenPrices != (TokenPrices{}) || prices.ImagePrice != nil || prices.SpeechPrice != nil ||
+		prices.TranscriptionPrice != nil || prices.TranslationPrice != nil
+}
+
+func (prices ModelPriceRates) validRates() bool {
+	return prices.TokenPrices.valid() && validContextTiers(prices.ContextTiers) &&
 		validOptionalPrices(prices.ImagePrice, prices.SpeechPrice, prices.TranscriptionPrice, prices.TranslationPrice)
+}
+
+func (prices ModelPriceRates) valid() bool {
+	// Context intervals inherit the input/output pair, even if request pricing
+	// is currently selected for generation.
+	return prices.hasBasePrices() && prices.validRates() && (len(prices.ContextTiers) == 0 || prices.InputPrice != nil)
 }
 
 func (prices ModelPriceRates) Version() string {
@@ -159,9 +249,20 @@ func decodeModelPrices(value string) (map[string]ModelPriceRates, error) {
 	if prices == nil {
 		return nil, ErrInvalidModelPrice
 	}
-	for _, price := range prices {
+	for key, price := range prices {
 		if !price.valid() {
 			return nil, ErrInvalidModelPrice
+		}
+		if len(price.ContextTiers) == 0 {
+			continue
+		}
+		channel, modelName, _ := strings.Cut(key, ":")
+		channelType, err := strconv.Atoi(channel)
+		if err != nil || modelName == "" {
+			return nil, ErrInvalidModelPrice
+		}
+		if !supportsContextTiers(price.ContextTiers, channelType, modelName) {
+			return nil, ErrUnsupportedPricing
 		}
 	}
 	return prices, nil
@@ -227,10 +328,11 @@ func pricingModels(db *gorm.DB, includeInactive bool, channelID int) ([]ModelPri
 			}
 			models = append(models, ModelPrice{
 				ModelName: entry.Upstream, ChannelType: channel.Type, DefaultPriceType: priceType,
-				CacheType:            channeltype.CachePricingType(channel.Type, entry.Upstream),
-				SupportsRequestPrice: channeltype.SupportsRequestPricing(channel.Type),
-				SupportsFastPrice:    entry.SupportsFast,
-				FastEnabled:          fastEnabled,
+				CacheType:              channeltype.CachePricingType(channel.Type, entry.Upstream),
+				SupportsRequestPrice:   channeltype.SupportsRequestPricing(channel.Type),
+				SupportsFastPrice:      entry.SupportsFast,
+				SupportsContextPricing: channeltype.SupportsContextPricing(channel.Type),
+				FastEnabled:            fastEnabled,
 			})
 		}
 	}
@@ -279,11 +381,11 @@ func UpdateManagedModelPrice(ctx context.Context, channelID int, row ModelPrice,
 }
 
 func updateModelPrice(db *gorm.DB, row ModelPrice, expectedVersion *string, channelID int) (ModelPrice, error) {
-	if !row.ModelPriceRates.valid() {
+	if (!row.hasBasePrices() && row.ContextTiers == nil) || !row.validRates() {
 		return ModelPrice{}, ErrInvalidModelPrice
 	}
 	if row.ChannelType == channeltype.DeepL {
-		if row.TranslationPrice == nil || row.TokenPrices != (TokenPrices{}) ||
+		if row.TranslationPrice == nil || row.TokenPrices != (TokenPrices{}) || len(row.ContextTiers) != 0 ||
 			row.ImagePrice != nil || row.SpeechPrice != nil || row.TranscriptionPrice != nil {
 			return ModelPrice{}, ErrUnsupportedPricing
 		}
@@ -298,21 +400,9 @@ func updateModelPrice(db *gorm.DB, row ModelPrice, expectedVersion *string, chan
 		if enabled.ModelName != row.ModelName || enabled.ChannelType != row.ChannelType {
 			continue
 		}
-		if row.RequestPrice != nil && !enabled.SupportsRequestPrice {
+		if row.RequestPrice != nil && !enabled.SupportsRequestPrice ||
+			!row.Cache.supported(enabled.CacheType) || !row.Fast.supported(enabled.SupportsFastPrice, enabled.CacheType) {
 			return ModelPrice{}, ErrUnsupportedPricing
-		}
-		caches := []*CachePrices{row.Cache}
-		if row.Fast != nil {
-			if !enabled.SupportsFastPrice {
-				return ModelPrice{}, ErrUnsupportedPricing
-			}
-			caches = append(caches, row.Fast.Cache)
-		}
-		for _, cache := range caches {
-			if cache != nil && (enabled.CacheType == "" ||
-				enabled.CacheType == channeltype.CachePricingRead && (cache.WritePrice != nil || cache.LongWritePrice != nil)) {
-				return ModelPrice{}, ErrUnsupportedPricing
-			}
 		}
 		enabled.ModelPriceRates = row.ModelPriceRates
 		if err := saveModelPrice(db, &enabled, expectedVersion); err != nil {
@@ -351,14 +441,6 @@ func saveModelPrice(db *gorm.DB, row *ModelPrice, expectedVersion *string) error
 	if query.Error != nil {
 		return query.Error
 	}
-	if query.RowsAffected == 0 {
-		if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&Option{Key: modelPricesOption}).Error; err != nil {
-			return err
-		}
-		if err := db.Take(&option, Option{Key: modelPricesOption}).Error; err != nil {
-			return err
-		}
-	}
 	prices, err := decodeStoredModelPrices(db, option.Value)
 	if err != nil {
 		return err
@@ -374,11 +456,14 @@ func saveModelPrice(db *gorm.DB, row *ModelPrice, expectedVersion *string) error
 			return ErrModelPriceChanged
 		}
 	}
-	if row.TokenPrices != (TokenPrices{}) {
-		if row.InputPrice == nil {
-			row.InputPrice, row.OutputPrice = current.InputPrice, current.OutputPrice
+	if next := row.TokenPrices; next != (TokenPrices{}) {
+		if next.InputPrice == nil {
+			next.InputPrice, next.OutputPrice = current.InputPrice, current.OutputPrice
 		}
-		current.TokenPrices = row.TokenPrices
+		current.TokenPrices = next
+	}
+	if row.ContextTiers != nil {
+		current.ContextTiers = append([]ContextPriceTier(nil), row.ContextTiers...)
 	}
 	if row.ImagePrice != nil {
 		current.ImagePrice = row.ImagePrice
@@ -392,10 +477,21 @@ func saveModelPrice(db *gorm.DB, row *ModelPrice, expectedVersion *string) error
 	if row.TranslationPrice != nil {
 		current.TranslationPrice = row.TranslationPrice
 	}
+	if !current.valid() {
+		return ErrInvalidModelPrice
+	}
+	if !supportsContextTiers(current.ContextTiers, row.ChannelType, row.ModelName) {
+		return ErrUnsupportedPricing
+	}
 	prices[key] = current
 	encoded, err := json.Marshal(prices)
 	if err != nil {
 		return err
+	}
+	if query.RowsAffected == 0 {
+		if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&Option{Key: modelPricesOption}).Error; err != nil {
+			return err
+		}
 	}
 	if value := string(encoded); value != option.Value {
 		// Preserve concurrent edits made by other instances sharing the options table.

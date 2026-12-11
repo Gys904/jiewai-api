@@ -13,10 +13,27 @@ type Usage struct {
 	CompletionTokensDetails *CompletionTokensDetails `json:"completion_tokens_details,omitempty"`
 	PromptTokensDetails     *PromptTokensDetails     `json:"prompt_tokens_details,omitempty"`
 
-	Cache             *CacheUsage `json:"-"`
-	Estimated         bool        `json:"-"`
-	RequestIncomplete bool        `json:"-"`
-	ServiceTier       string      `json:"-"`
+	Cache             *CacheUsage   `json:"-"`
+	ContextInput      *InputContext `json:"-"`
+	ContextUsage      *ContextUsage `json:"-"`
+	Estimated         bool          `json:"-"`
+	RequestIncomplete bool          `json:"-"`
+	ServiceTier       string        `json:"-"`
+}
+
+// InputContext measures the full input for context-based pricing. A negative
+// token count indicates invalid usage.
+type InputContext struct {
+	Tokens           int64
+	Estimated        bool
+	MissingPrompt    bool // The estimate covers the full input and cannot be split into cache counts.
+	IndependentCache bool // Reported ordinary input excludes cache reads and writes.
+}
+
+// ContextUsage preserves reported splits omitted by the last stream usage frame.
+type ContextUsage struct {
+	CompletionTokens    *int
+	PromptTokensDetails *PromptTokensDetails
 }
 
 func IsFastServiceTier(tier string) bool {

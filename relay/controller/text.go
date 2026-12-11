@@ -2,7 +2,6 @@ package controller
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,10 +18,14 @@ import (
 	dbmodel "jiewai-api/model"
 	"jiewai-api/relay"
 	"jiewai-api/relay/adaptor"
+	"jiewai-api/relay/adaptor/aws"
+	awsclaude "jiewai-api/relay/adaptor/aws/claude"
 	"jiewai-api/relay/adaptor/deepl"
 	"jiewai-api/relay/adaptor/openai"
+	"jiewai-api/relay/adaptor/vertexai"
+	vertexclaude "jiewai-api/relay/adaptor/vertexai/claude"
+	vertexgemini "jiewai-api/relay/adaptor/vertexai/gemini"
 	"jiewai-api/relay/apitype"
-	"jiewai-api/relay/billing"
 	"jiewai-api/relay/channeltype"
 	"jiewai-api/relay/meta"
 	"jiewai-api/relay/model"
@@ -106,9 +109,15 @@ func RelayTextHelper(c *gin.Context) (relayErr *model.ErrorWithStatusCode) {
 	}
 	meta.PromptTokens = promptTokens
 
+	converterRequest := textRequest
 	maxOutputTokens := textRequest.MaxTokens
-	if cap := textRequest.MaxCompletionTokens; price.requestRate == nil && cap != nil && *cap > maxOutputTokens {
-		maxOutputTokens = *cap
+	if limit, ok := convertedChatOutputLimit(textRequest, meta); ok {
+		maxOutputTokens = limit
+		cappedRequest := *textRequest
+		cappedRequest.MaxTokens = limit
+		converterRequest = &cappedRequest
+	} else if limit := textRequest.MaxCompletionTokens; price.requestRate == nil && limit != nil && *limit > maxOutputTokens {
+		maxOutputTokens = *limit
 	}
 	reserve, err := price.reservation(promptTokens, maxOutputTokens, meta.Mode)
 	if err != nil {
@@ -118,7 +127,7 @@ func RelayTextHelper(c *gin.Context) (relayErr *model.ErrorWithStatusCode) {
 	if relayErr != nil {
 		return relayErr
 	}
-	defer refundUnsettledCharge(ctx, reservation, &relayErr)
+	defer finishRelayCharge(c, c.Request, reservation, &relayErr)
 
 	adaptor := relay.GetAdaptor(meta.APIType)
 	if adaptor == nil {
@@ -141,13 +150,15 @@ func RelayTextHelper(c *gin.Context) (relayErr *model.ErrorWithStatusCode) {
 		body, err = responses.upstreamBody(meta, filteredBody)
 		requestBody = bytes.NewReader(body)
 	default:
-		requestBody, err = getRequestBody(c, meta, textRequest, adaptor, filteredBody)
+		requestBody, err = getRequestBody(c, meta, converterRequest, adaptor, filteredBody)
 	}
 	if err != nil {
 		return openai.ErrorWrapper(err, "convert_request_failed", http.StatusInternalServerError)
 	}
 
-	// do request
+	if relayErr := dispatchCharge(c, meta, reservation); relayErr != nil {
+		return relayErr
+	}
 	resp, err := adaptor.DoRequest(c, meta, requestBody)
 	if err != nil {
 		if native {
@@ -178,10 +189,38 @@ func RelayTextHelper(c *gin.Context) (relayErr *model.ErrorWithStatusCode) {
 	if capture := dbmodel.RelayLogFromContext(ctx); capture != nil && usage.RequestIncomplete {
 		capture.Attempt.Outcome = "incomplete"
 	}
-	reservation.ScheduleSettlement(ctx, func(ctx context.Context, reservation *billing.Reservation) {
-		settleTextCharge(ctx, usage, meta, price, reservation, systemPromptReset)
-	})
+	settleTextCharge(ctx, usage, meta, price, reservation, systemPromptReset)
 	return nil
+}
+
+// convertedChatOutputLimit resolves the stricter positive cap for chat converters
+// that only read MaxTokens. A missing cap leaves their defaults untouched.
+func convertedChatOutputLimit(request *model.GeneralOpenAIRequest, meta *meta.Meta) (int, bool) {
+	if meta.Mode != relaymode.ChatCompletions {
+		return 0, false
+	}
+	limit := request.MaxTokens
+	if completionLimit := request.MaxCompletionTokens; completionLimit != nil && *completionLimit > 0 && (limit <= 0 || *completionLimit < limit) {
+		limit = *completionLimit
+	}
+	if limit <= 0 {
+		return 0, false
+	}
+
+	switch meta.APIType {
+	case apitype.Anthropic, apitype.Gemini:
+		return limit, true
+	case apitype.VertexAI:
+		switch vertexai.GetAdaptor(meta.ActualModelName).(type) {
+		case *vertexclaude.Adaptor, *vertexgemini.Adaptor:
+			return limit, true
+		}
+	case apitype.AwsClaude:
+		if _, ok := aws.GetAdaptor(meta.ActualModelName).(*awsclaude.Adaptor); ok {
+			return limit, true
+		}
+	}
+	return 0, false
 }
 
 func relayTranslation(c *gin.Context, meta *meta.Meta, request *model.GeneralOpenAIRequest) (relayErr *model.ErrorWithStatusCode) {
@@ -192,13 +231,16 @@ func relayTranslation(c *gin.Context, meta *meta.Meta, request *model.GeneralOpe
 	if relayErr != nil {
 		return relayErr
 	}
-	defer refundUnsettledCharge(ctx, charge.Reservation, &relayErr)
+	defer finishRelayCharge(c, c.Request, charge.Reservation, &relayErr)
 
 	body, err := json.Marshal(upstream)
 	if err != nil {
 		return openai.ErrorWrapper(err, "convert_request_failed", http.StatusInternalServerError)
 	}
 	adapter := &deepl.Adaptor{}
+	if relayErr := dispatchCharge(c, meta, charge.Reservation); relayErr != nil {
+		return relayErr
+	}
 	resp, err := adapter.DoRequest(c, meta, bytes.NewReader(body))
 	if err != nil {
 		return openai.ErrorWrapper(err, "do_request_failed", http.StatusInternalServerError)

@@ -2,28 +2,10 @@ package openai
 
 import "jiewai-api/relay/model"
 
-type TextContent struct {
-	Type string `json:"type,omitempty"`
-	Text string `json:"text,omitempty"`
-}
-
-type ImageContent struct {
-	Type     string          `json:"type,omitempty"`
-	ImageURL *model.ImageURL `json:"image_url,omitempty"`
-}
-
 type ChatRequest struct {
 	Model     string          `json:"model"`
 	Messages  []model.Message `json:"messages"`
 	MaxTokens int             `json:"max_tokens"`
-}
-
-type TextRequest struct {
-	Model     string          `json:"model"`
-	Messages  []model.Message `json:"messages"`
-	Prompt    string          `json:"prompt"`
-	MaxTokens int             `json:"max_tokens"`
-	//Stream   bool      `json:"stream"`
 }
 
 // ImageRequest docs: https://platform.openai.com/docs/api-reference/images/create
@@ -71,16 +53,127 @@ type TextToSpeechRequest struct {
 	ResponseFormat string  `json:"response_format"`
 }
 
-type UsageOrResponseText struct {
-	*model.Usage
-	ResponseText string
-}
-
 type SlimTextResponse struct {
 	Choices     []TextResponseChoice `json:"choices"`
 	model.Usage `json:"usage"`
 	ServiceTier model.ReportedServiceTier `json:"service_tier"`
 	Error       model.Error               `json:"error"`
+}
+
+// nonStreamTextResponse is the handler's decoding view, not the shared response schema.
+type nonStreamTextResponse struct {
+	Choices []struct {
+		TextResponseChoice
+		Text any `json:"text"`
+	} `json:"choices"`
+	Usage       *reportedTextUsage        `json:"usage"`
+	ServiceTier model.ReportedServiceTier `json:"service_tier"`
+	Error       model.Error               `json:"error"`
+}
+
+type reportedTextUsage struct {
+	reportedTokenCounts
+	PromptTokensDetails     *model.PromptTokensDetails     `json:"prompt_tokens_details"`
+	CompletionTokensDetails *model.CompletionTokensDetails `json:"completion_tokens_details"`
+}
+
+type reportedTokenCounts struct {
+	PromptTokens     *int `json:"prompt_tokens"`
+	CompletionTokens *int `json:"completion_tokens"`
+	TotalTokens      *int `json:"total_tokens"`
+	observedSplit    *model.InputContext
+}
+
+func (r *reportedTokenCounts) update(latest reportedTokenCounts) {
+	if latest.PromptTokens != nil && (r.PromptTokens == nil || *r.PromptTokens >= 0) {
+		r.PromptTokens = latest.PromptTokens
+	}
+	if latest.CompletionTokens != nil {
+		r.CompletionTokens = latest.CompletionTokens
+	}
+	if latest.TotalTokens != nil {
+		r.TotalTokens = latest.TotalTokens
+	}
+	// A split from one frame is stronger evidence than mixing counters that
+	// may have accumulated to different points in the stream.
+	if r.PromptTokens == nil {
+		if observed := latest.contextFromTotals(); observed != nil {
+			r.observedSplit = observed
+		}
+	}
+}
+
+func (r reportedTokenCounts) observedContext() *model.InputContext {
+	if r.PromptTokens != nil {
+		return &model.InputContext{Tokens: int64(*r.PromptTokens)}
+	}
+	if r.observedSplit != nil {
+		return r.observedSplit
+	}
+	return r.contextFromTotals()
+}
+
+func (r reportedTokenCounts) contextFromTotals() *model.InputContext {
+	if r.TotalTokens != nil && r.CompletionTokens != nil && *r.CompletionTokens >= 0 && *r.TotalTokens >= *r.CompletionTokens {
+		return &model.InputContext{Tokens: int64(*r.TotalTokens - *r.CompletionTokens)}
+	}
+	return nil
+}
+
+func (r reportedTokenCounts) contextInput(estimate int) *model.InputContext {
+	if observed := r.observedContext(); observed != nil {
+		return observed
+	}
+	return &model.InputContext{Tokens: int64(estimate), Estimated: true, MissingPrompt: true}
+}
+
+type streamUsageEvidence struct {
+	counts        reportedTokenCounts
+	promptDetails *model.PromptTokensDetails
+	detailsPrompt int64
+}
+
+func (e *streamUsageEvidence) observe(counts reportedTokenCounts, details *model.PromptTokensDetails) {
+	e.counts.update(counts)
+	if details == nil {
+		return
+	}
+	context := counts.observedContext()
+	if context == nil {
+		context = e.counts.observedContext()
+	}
+	if context != nil && context.Tokens >= 0 {
+		e.promptDetails = details
+		e.detailsPrompt = context.Tokens
+	}
+}
+
+func (e *streamUsageEvidence) missingFields(output *int, details *model.PromptTokensDetails, context *model.InputContext) *model.ContextUsage {
+	var usage model.ContextUsage
+	if output == nil {
+		usage.CompletionTokens = e.counts.CompletionTokens
+	}
+	if details == nil && context != nil && !context.MissingPrompt && context.Tokens == e.detailsPrompt {
+		usage.PromptTokensDetails = e.promptDetails
+	}
+	if usage.CompletionTokens == nil && usage.PromptTokensDetails == nil {
+		return nil
+	}
+	return &usage
+}
+
+func (r *reportedTextUsage) usage() model.Usage {
+	usage := model.Usage{PromptTokensDetails: r.PromptTokensDetails, CompletionTokensDetails: r.CompletionTokensDetails}
+	if r.PromptTokens != nil {
+		usage.PromptTokens = *r.PromptTokens
+	}
+	if r.CompletionTokens != nil {
+		usage.CompletionTokens = *r.CompletionTokens
+	}
+	if r.TotalTokens != nil {
+		usage.TotalTokens = *r.TotalTokens
+	}
+	return usage
 }
 
 type TextResponseChoice struct {

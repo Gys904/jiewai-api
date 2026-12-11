@@ -83,6 +83,16 @@ func SupportsRequestPricing(channelType int) bool {
 	}
 }
 
+func SupportsContextPricing(channelType int) bool {
+	// These adaptors normalize input usage for context interval selection.
+	switch channelType {
+	case OpenAI, OpenAICompatible, Custom, Azure, Anthropic, Gemini, GeminiOpenAICompatible, VertextAI:
+		return true
+	default:
+		return false
+	}
+}
+
 func SupportsTextRequestPrice(mode, channelType int) bool {
 	return SupportsRequestPricing(channelType) && (mode == relaymode.ChatCompletions || mode == relaymode.Responses ||
 		relaymode.IsNativeGeneration(mode) || mode == relaymode.Completions && ToAPIType(channelType) == apitype.OpenAI)

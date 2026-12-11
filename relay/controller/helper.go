@@ -50,7 +50,7 @@ func getPromptTokens(textRequest *relaymodel.GeneralOpenAIRequest, relayMode int
 		return openai.CountTokenMessages(textRequest.Messages, textRequest.Model)
 	case relaymode.Completions:
 		return openai.CountTokenInput(textRequest.Prompt, textRequest.Model)
-	case relaymode.Moderations:
+	case relaymode.Embeddings, relaymode.Moderations:
 		return openai.CountTokenInput(textRequest.Input, textRequest.Model)
 	}
 	return 0
@@ -76,31 +76,54 @@ func reserveCharge(ctx context.Context, meta *meta.Meta, amount money.Amount) (*
 	}
 }
 
-func refundUnsettledCharge(ctx context.Context, reservation *billing.Reservation, relayErr **relaymodel.ErrorWithStatusCode) {
-	if reservation.Refund(ctx) {
+func dispatchCharge(c *gin.Context, meta *meta.Meta, reservation *billing.Reservation) *relaymodel.ErrorWithStatusCode {
+	ctx, err := reservation.Dispatch(meta.ChannelId, meta.ActualModelName, meta.TokenName)
+	if err != nil {
+		logger.Error(c.Request.Context(), "error marking relay charge dispatched: "+err.Error())
+		return openai.ErrorWrapper(errors.New("could not confirm upstream dispatch for billing"), "mark_dispatch_failed", http.StatusServiceUnavailable)
+	}
+	c.Request = c.Request.WithContext(ctx)
+	return nil
+}
+
+func finishRelayCharge(c *gin.Context, request *http.Request, reservation *billing.Reservation, relayErr **relaymodel.ErrorWithStatusCode) {
+	// A canceled upstream attempt must not cancel the original request or block
+	// a retry whose refund was confirmed.
+	c.Request = request
+	err := reservation.Refund(request.Context())
+	if err == nil {
 		return
 	}
-	// Keep the original upstream status and response handling, if any.
-	if *relayErr == nil {
+	if errors.Is(err, billing.ErrLeaseLost) {
+		// This cancellation was caused by local billing, not the upstream.
+		leaseErr := openai.ErrorWrapper(err, "relay_charge_lease_lost", http.StatusServiceUnavailable)
+		if *relayErr != nil {
+			leaseErr.StreamErrorWritten = (*relayErr).StreamErrorWritten
+		}
+		*relayErr = leaseErr
+	} else if *relayErr == nil {
+		// Keep the original upstream status and response handling, if any.
 		*relayErr = openai.ErrorWrapper(errors.New("could not refund reserved billing amount"), "refund_charge_failed", http.StatusInternalServerError)
 	}
 	(*relayErr).RefundFailed = true
 }
 
 func settleTextCharge(ctx context.Context, usage *relaymodel.Usage, meta *meta.Meta, price textPrice, reservation *billing.Reservation, systemPromptReset bool) {
-	promptTokens := usage.PromptTokens
-	completionTokens := usage.CompletionTokens
-	snapshot := &model.LogBilling{
-		InputTokens:    promptTokens,
-		OutputTokens:   completionTokens,
-		UsageSource:    "upstream",
-		ReservedAmount: reservation.Amount(),
+	billable := *usage
+	snapshot := &model.LogBilling{ReservedAmount: reservation.Amount()}
+	rates, tierDetails, err := price.forUsage(meta, &billable, snapshot)
+	if err != nil {
+		logger.Errorf(ctx, "invalid billable input context for model %s: %v", meta.ActualModelName, err)
+		failCharge(ctx, reservation, snapshot, "计费用量无效")
+		return
 	}
-	if usage.Estimated {
+	promptTokens, completionTokens := billable.PromptTokens, billable.CompletionTokens
+	snapshot.InputTokens, snapshot.OutputTokens = promptTokens, completionTokens
+	snapshot.UsageSource = "upstream"
+	if billable.Estimated {
 		snapshot.UsageSource = "estimated"
 	}
-	rates, tierDetails := price.forUsage(meta, usage, snapshot)
-	amount, details, err := rates.settle(usage, snapshot)
+	amount, details, err := rates.settle(&billable, snapshot)
 	if err != nil {
 		logger.Errorf(ctx, "invalid billable usage for model %s: %d input tokens, %d output tokens: %v", meta.ActualModelName, promptTokens, completionTokens, err)
 		failCharge(ctx, reservation, snapshot, "计费用量无效")
@@ -141,11 +164,6 @@ func settleTextCharge(ctx context.Context, usage *relaymodel.Usage, meta *meta.M
 
 func settleCharge(ctx context.Context, reservation *billing.Reservation, log *model.Log) {
 	snapshot := log.Billing
-	if err := reservation.Settle(ctx, log.Amount, log.ChannelId); err != nil {
-		logger.Error(ctx, "error settling relay charge: "+err.Error())
-		failCharge(ctx, reservation, snapshot, "金额结算失败")
-		return
-	}
 	if snapshot.Status == "" {
 		snapshot.Status = "settled"
 	}
@@ -155,21 +173,23 @@ func settleCharge(ctx context.Context, reservation *billing.Reservation, log *mo
 	} else if delta < 0 {
 		snapshot.RefundedAmount = -delta
 	}
-	model.RecordConsumeLog(ctx, log)
+	reservation.ScheduleSettlement(ctx, log)
 }
 
 func failCharge(ctx context.Context, reservation *billing.Reservation, snapshot *model.LogBilling, note string) {
-	refunded := reservation.Refund(ctx)
+	refunded := reservation.Refund(ctx) == nil
 	snapshot.Status, snapshot.Note = "failed", note
 	if snapshot.ReservedAmount > 0 {
 		if refunded {
 			snapshot.RefundedAmount = snapshot.ReservedAmount
 			snapshot.Note += "，已退回预扣金额"
 		} else {
-			snapshot.Note += "，退回预扣金额失败"
+			snapshot.Note += "，退回预扣金额未确认"
 		}
 	}
-	model.RecordRelaySettlementFailure(ctx, snapshot, !refunded)
+	model.ScheduleRelaySettlement(ctx, func(ctx context.Context) {
+		model.RecordRelaySettlementFailure(ctx, snapshot, !refunded)
+	})
 }
 
 func isErrorHappened(meta *meta.Meta, resp *http.Response) bool {

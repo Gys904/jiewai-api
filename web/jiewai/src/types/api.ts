@@ -116,10 +116,21 @@ export interface LogBillingPrices {
   currency?: string
 }
 
+type LogUsageSource = 'upstream' | 'estimated'
+
+export interface LogBillingContext {
+  input_tokens: number
+  source: LogUsageSource
+  /** 包含下限，0 表示基础档。 */
+  min_input_tokens: number
+  /** 不含上限，缺省表示无上限。 */
+  max_input_tokens?: number
+}
+
 export interface LogBilling {
   status: 'settled' | 'refunded' | 'failed' | 'none'
   mode?: 'tokens' | 'request' | 'ratio' | 'images' | 'characters'
-  usage_source?: 'upstream' | 'estimated'
+  usage_source?: LogUsageSource
   quantity?: number
   input_tokens: number
   output_tokens: number
@@ -134,6 +145,7 @@ export interface LogBilling {
   additional_amount: string
   refunded_amount: string
   settled_amount: string
+  context?: LogBillingContext
   prices?: LogBillingPrices
   note?: string
 }

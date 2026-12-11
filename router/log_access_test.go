@@ -226,7 +226,7 @@ func TestLogRuntimeDiagnostics(t *testing.T) {
 
 func TestMoneyTopUpRelaySettlementAndRefund(t *testing.T) {
 	f := newLogAccessFixture(t)
-	if err := f.db.AutoMigrate(&model.Token{}, &model.Channel{}, &model.Ability{}); err != nil {
+	if err := f.db.AutoMigrate(&model.Token{}, &model.Channel{}, &model.Ability{}, &model.RelayCharge{}); err != nil {
 		t.Fatal(err)
 	}
 	SetRelayRouter(f.engine)

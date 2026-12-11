@@ -3,6 +3,7 @@ package gemini
 import (
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -74,9 +75,14 @@ func TestNativeStreamPreservesChunksAndUsage(t *testing.T) {
 	c, _ := gin.CreateTestContext(recorder)
 	c.Set(ctxkey.KeyRequestBody, []byte(`{"stream":true,"stream_options":{"include_usage":true}}`))
 	usage, respErr := (&Adaptor{}).DoResponse(c, nativeTestResponse(strings.NewReader(upstream)), &meta.Meta{IsStream: true, ActualModelName: "gemini-test", PromptTokens: 99})
-	if respErr != nil || usage == nil || *usage != (model.Usage{PromptTokens: 12, CompletionTokens: 5, TotalTokens: 17}) {
+	if respErr != nil || usage == nil || usage.ContextInput == nil || *usage.ContextInput != (model.InputContext{Tokens: 12}) {
 		t.Fatalf("response error = %+v, usage = %+v", respErr, usage)
 	}
+	wantUsage := model.Usage{PromptTokens: 12, CompletionTokens: 5, TotalTokens: 17, ContextInput: usage.ContextInput}
+	if *usage != wantUsage {
+		t.Fatalf("usage = %+v, want %+v", usage, wantUsage)
+	}
+	wantUsage.ContextInput = nil
 	frames := strings.Split(strings.TrimSpace(recorder.Body.String()), "\n\n")
 	if len(frames) != 5 || frames[4] != "data: [DONE]" {
 		t.Fatalf("unexpected stream framing, got %d frames", len(frames))
@@ -101,7 +107,7 @@ func TestNativeStreamPreservesChunksAndUsage(t *testing.T) {
 		t.Fatal("assistant role should be sent once per choice")
 	}
 	finish := chunks[2].Choices[0].FinishReason
-	if finish == nil || *finish != "tool_calls" || len(chunks[3].Choices) != 0 || !strings.Contains(frames[3], `"choices":[]`) || chunks[3].Usage == nil || *chunks[3].Usage != *usage {
+	if finish == nil || *finish != "tool_calls" || len(chunks[3].Choices) != 0 || !strings.Contains(frames[3], `"choices":[]`) || chunks[3].Usage == nil || *chunks[3].Usage != wantUsage {
 		t.Fatal("stream is missing the tool-call finish or usage chunk")
 	}
 }
@@ -142,13 +148,40 @@ func TestNativeUsageFallback(t *testing.T) {
 	t.Cleanup(func() { config.ApproximateTokenEnabled = saved })
 	const output = "a response with multiple tokens"
 	estimated := (ChatUsageMetadata{}).toOpenAI(9, "gemini-test", output)
-	if estimated.PromptTokens != 9 || estimated.CompletionTokens != openai.CountTokenText(output, "gemini-test") || estimated.TotalTokens != 9+estimated.CompletionTokens {
+	if estimated.PromptTokens != 9 || estimated.CompletionTokens != openai.CountTokenText(output, "gemini-test") || estimated.TotalTokens != 9+estimated.CompletionTokens ||
+		estimated.ContextInput == nil || *estimated.ContextInput != (model.InputContext{Tokens: 9, Estimated: true, MissingPrompt: true}) {
 		t.Fatalf("unexpected fallback usage: %+v", estimated)
 	}
 	zero := 0
 	actual := (ChatUsageMetadata{PromptTokenCount: &zero, CandidatesTokenCount: &zero, TotalTokenCount: &zero}).toOpenAI(9, "gemini-test", output)
-	if actual != (model.Usage{}) {
+	if actual != (model.Usage{ContextInput: actual.ContextInput}) || actual.ContextInput == nil || *actual.ContextInput != (model.InputContext{}) {
 		t.Fatalf("explicit zero counts were replaced by estimates: %+v", actual)
+	}
+	actual = (ChatUsageMetadata{PromptTokenCount: &zero}).toOpenAI(9, "gemini-test", output)
+	if !actual.Estimated || actual.ContextInput == nil || *actual.ContextInput != (model.InputContext{}) {
+		t.Fatalf("output estimate affected reported context: %+v", actual)
+	}
+}
+
+func TestGeminiContextToolInput(t *testing.T) {
+	estimate, tools, candidate, thought, total, smallTotal, large, invalid := 9, 3, 5, 2, 29, 6, math.MaxInt, -1
+	for _, tt := range []struct {
+		name  string
+		usage ChatUsageMetadata
+		want  model.InputContext
+	}{
+		{"observed input already includes tools", ChatUsageMetadata{ToolUsePromptTokenCount: &tools, CandidatesTokenCount: &candidate, ThoughtsTokenCount: &thought, TotalTokenCount: &total}, model.InputContext{Tokens: 22}},
+		{"only tool input reported", ChatUsageMetadata{ToolUsePromptTokenCount: &tools, CandidatesTokenCount: &candidate}, model.InputContext{Tokens: 12, Estimated: true, MissingPrompt: true}},
+		{"remainder below known tool input needs estimate", ChatUsageMetadata{ToolUsePromptTokenCount: &tools, CandidatesTokenCount: &candidate, TotalTokenCount: &smallTotal}, model.InputContext{Tokens: 12, Estimated: true, MissingPrompt: true}},
+		{"negative tools cannot cancel prompt", ChatUsageMetadata{PromptTokenCount: &estimate, ToolUsePromptTokenCount: &invalid}, model.InputContext{Tokens: -1}},
+		{"prompt and tool overflow", ChatUsageMetadata{PromptTokenCount: &large, ToolUsePromptTokenCount: &tools}, model.InputContext{Tokens: -1}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			usage := tt.usage.toOpenAI(estimate, "gemini-test", "")
+			if usage.ContextInput == nil || *usage.ContextInput != tt.want {
+				t.Fatalf("context = %+v, want %+v", usage.ContextInput, tt.want)
+			}
+		})
 	}
 }
 
@@ -194,7 +227,8 @@ func TestGenerateContentNativeJSON(t *testing.T) {
 	usage, failure := (&Adaptor{}).DoResponse(c, nativeTestResponse(strings.NewReader(body)), m)
 	if failure != nil || usage == nil || usage.Estimated || usage.RequestIncomplete || usage.PromptTokens != 25 ||
 		usage.CompletionTokens != 14 || usage.TotalTokens != 39 || usage.CompletionTokensDetails == nil ||
-		usage.CompletionTokensDetails.ReasoningTokens != 4 || usage.Cache == nil || usage.Cache.ReadTokens == nil || *usage.Cache.ReadTokens != 11 {
+		usage.CompletionTokensDetails.ReasoningTokens != 4 || usage.Cache == nil || usage.Cache.ReadTokens == nil || *usage.Cache.ReadTokens != 11 ||
+		usage.ContextInput == nil || *usage.ContextInput != (model.InputContext{Tokens: 25}) {
 		t.Fatalf("response error = %+v, usage = %+v", failure, usage)
 	}
 	if recorder.Code != http.StatusOK || recorder.Header().Get("Content-Type") != "application/json" || recorder.Body.String() != body {
@@ -242,7 +276,8 @@ func TestGenerateContentNativeStream(t *testing.T) {
 	usage, failure := (&Adaptor{}).DoResponse(c, nativeTestResponse(strings.NewReader(upstream)), m)
 	if failure != nil || usage == nil || usage.Estimated || usage.RequestIncomplete || usage.PromptTokens != 12 ||
 		usage.CompletionTokens != 9 || usage.TotalTokens != 21 || usage.CompletionTokensDetails == nil ||
-		usage.CompletionTokensDetails.ReasoningTokens != 4 || usage.Cache == nil || usage.Cache.ReadTokens == nil || *usage.Cache.ReadTokens != 3 {
+		usage.CompletionTokensDetails.ReasoningTokens != 4 || usage.Cache == nil || usage.Cache.ReadTokens == nil || *usage.Cache.ReadTokens != 3 ||
+		usage.ContextInput == nil || *usage.ContextInput != (model.InputContext{Tokens: 12}) {
 		t.Fatalf("response error = %+v, usage = %+v", failure, usage)
 	}
 	if recorder.Body.String() != passthrough || recorder.Header().Get("Content-Type") != "text/event-stream" || !recorder.Flushed {
@@ -301,6 +336,53 @@ func TestGenerateContentNativeUsageFallback(t *testing.T) {
 	want := openai.CountTokenText(`response textlookup{"value":123}some thought text`, m.ActualModelName)
 	if failure != nil || usage == nil || !usage.Estimated || usage.PromptTokens != 17 || usage.CompletionTokens != want || usage.TotalTokens != 17+want {
 		t.Fatalf("response error = %+v, usage = %+v", failure, usage)
+	}
+}
+
+func TestEmbeddingResponseUsage(t *testing.T) {
+	const vector = `"embeddings":[{"values":[0.25,-0.5]}]`
+	const estimate = 19
+	estimated := model.Usage{PromptTokens: estimate, TotalTokens: estimate, Estimated: true}
+	noVectors := model.Usage{RequestIncomplete: true}
+	for _, tc := range []struct {
+		name string
+		body string
+		want model.Usage
+	}{
+		{"reported count", `{` + vector + `,"usageMetadata":{"promptTokenCount":7}}`, model.Usage{PromptTokens: 7, TotalTokens: 7}},
+		{"missing count", `{` + vector + `}`, estimated},
+		{"null count", `{` + vector + `,"usageMetadata":{"promptTokenCount":null}}`, estimated},
+		{"explicit zero", `{` + vector + `,"usageMetadata":{"promptTokenCount":0}}`, model.Usage{}},
+		{"negative count", `{` + vector + `,"usageMetadata":{"promptTokenCount":-1}}`, estimated},
+		{"malformed count", `{` + vector + `,"usageMetadata":{"promptTokenCount":"7"}}`, estimated},
+		{"generation response", `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":7}}`, noVectors},
+		{"empty response", `{}`, noVectors},
+		{"empty vector values", `{"embeddings":[{"values":[]},{}],"usageMetadata":{"promptTokenCount":7}}`, noVectors},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			m := &meta.Meta{Mode: relaymode.Embeddings, PromptTokens: estimate}
+			usage, failure := (&Adaptor{}).DoResponse(c, nativeTestResponse(strings.NewReader(tc.body)), m)
+			if failure != nil || usage == nil || *usage != tc.want {
+				t.Fatalf("response error = %+v, usage = %+v, want %+v", failure, usage, tc.want)
+			}
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("response status = %d, want 200", recorder.Code)
+			}
+			var response openai.EmbeddingResponse
+			if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if want := (model.Usage{PromptTokens: tc.want.PromptTokens, TotalTokens: tc.want.TotalTokens}); response.Usage != want {
+				t.Errorf("translated usage = %+v, want %+v", response.Usage, want)
+			}
+			if !tc.want.RequestIncomplete {
+				if len(response.Data) != 1 || len(response.Data[0].Embedding) != 2 || response.Data[0].Embedding[0] != 0.25 || response.Data[0].Embedding[1] != -0.5 {
+					t.Errorf("translated response lost the vector: %+v", response.Data)
+				}
+			}
+		})
 	}
 }
 

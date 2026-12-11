@@ -47,7 +47,7 @@ func RelayAudioHelper(c *gin.Context, relayMode int) (relayErr *relaymodel.Error
 	if relayErr != nil {
 		return relayErr
 	}
-	defer refundUnsettledCharge(ctx, charge.Reservation, &relayErr)
+	defer finishRelayCharge(c, c.Request, charge.Reservation, &relayErr)
 
 	fullRequestURL := openai.GetFullRequestURL(meta.BaseURL, meta.RequestURLPath, meta.ChannelType)
 	azureDeployment := meta.ChannelType == channeltype.Azure && (relayMode == relaymode.AudioTranscription || speech)
@@ -71,7 +71,10 @@ func RelayAudioHelper(c *gin.Context, relayMode int) (relayErr *relaymodel.Error
 	req.Header.Set("Content-Type", input.contentType)
 	req.Header.Set("Accept", c.Request.Header.Get("Accept"))
 
-	resp, err := client.HTTPClient.Do(req)
+	if relayErr := dispatchCharge(c, meta, charge.Reservation); relayErr != nil {
+		return relayErr
+	}
+	resp, err := client.HTTPClient.Do(req.WithContext(c.Request.Context()))
 	if err != nil {
 		return openai.ErrorWrapper(err, "do_request_failed", http.StatusInternalServerError)
 	}

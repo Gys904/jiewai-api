@@ -258,7 +258,7 @@ export function ChannelPage() {
           </>
         )}
       />
-      {list.error && <AdminNotice status='danger'>{list.error}</AdminNotice>}
+      {list.error && <AdminNotice>{list.error}</AdminNotice>}
       <Table aria-busy={list.isLoading || pending}>
         <Table.ScrollContainer>
           <Table.Content aria-label={t('渠道列表')} className={detail ? 'min-w-[1150px]' : 'min-w-[850px]'} sortDescriptor={sortColumn ? sort : undefined} onSortChange={setSort}>

@@ -30,28 +30,6 @@ type ImageInput struct {
 	Height          int    `json:"height" binding:"required,min=256,max=1440"`
 }
 
-// InpaintingImageByFlusReplicateRequest is request to inpainting image by flux pro
-//
-// https://replicate.com/black-forest-labs/flux-fill-pro/api/schema
-type InpaintingImageByFlusReplicateRequest struct {
-	Input FluxInpaintingInput `json:"input"`
-}
-
-// FluxInpaintingInput is input of DrawImageByFluxProRequest
-//
-// https://replicate.com/black-forest-labs/flux-fill-pro/api/schema
-type FluxInpaintingInput struct {
-	Mask             string `json:"mask" binding:"required"`
-	Image            string `json:"image" binding:"required"`
-	Seed             int    `json:"seed"`
-	Steps            int    `json:"steps" binding:"required,min=1"`
-	Prompt           string `json:"prompt" binding:"required,min=5"`
-	Guidance         int    `json:"guidance" binding:"required,min=2,max=5"`
-	OutputFormat     string `json:"output_format"`
-	SafetyTolerance  int    `json:"safety_tolerance" binding:"required,min=1,max=5"`
-	PromptUnsampling bool   `json:"prompt_unsampling"`
-}
-
 // ImageResponse is response of DrawImageByFluxProRequest
 //
 // https://replicate.com/black-forest-labs/flux-pro?prediction=kg1krwsdf9rg80ch1sgsrgq7h8&output=json

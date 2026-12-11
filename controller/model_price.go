@@ -31,15 +31,22 @@ func GetModelPrices(c *gin.Context) {
 
 func UpdateModelPrice(c *gin.Context) {
 	var input struct {
-		ModelName       string  `json:"model_name"`
-		ChannelType     *int    `json:"channel_type"`
-		ChannelID       *int    `json:"channel_id"`
-		ExpectedVersion *string `json:"expected_version"`
+		ModelName       string          `json:"model_name"`
+		ChannelType     *int            `json:"channel_type"`
+		ChannelID       *int            `json:"channel_id"`
+		ExpectedVersion *string         `json:"expected_version"`
+		ContextTiers    json.RawMessage `json:"context_tiers"`
 		model.ModelPriceRates
 	}
 	body := http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10)
 	decoder := json.NewDecoder(body)
-	if err := decoder.Decode(&input); err != nil || decoder.Decode(new(json.RawMessage)) != io.EOF ||
+	err := decoder.Decode(&input)
+	if err == nil && input.ContextTiers != nil {
+		// An omitted array preserves the saved intervals. An empty array clears them.
+		err = json.Unmarshal(input.ContextTiers, &input.ModelPriceRates.ContextTiers)
+	}
+	if err != nil || decoder.Decode(new(json.RawMessage)) != io.EOF ||
+		(input.ContextTiers != nil && input.ModelPriceRates.ContextTiers == nil) ||
 		input.ModelName == "" || input.ChannelType == nil ||
 		input.ChannelID != nil && (*input.ChannelID <= 0 || input.ExpectedVersion == nil) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": i18n.Translate(c, "invalid_parameter")})
@@ -50,7 +57,6 @@ func UpdateModelPrice(c *gin.Context) {
 		ChannelType:     *input.ChannelType,
 		ModelPriceRates: input.ModelPriceRates,
 	}
-	var err error
 	if input.ChannelID == nil {
 		row, err = model.UpdateModelPrice(row, input.ExpectedVersion)
 	} else {

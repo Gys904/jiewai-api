@@ -253,7 +253,7 @@ export function RatioGroup({ options, active, onCommit }: {
               )}
             </Table>
           </>
-        ) : <AdminNotice status='danger'>{t('已保存的倍率配置无法读取。')}</AdminNotice>}
+        ) : <AdminNotice>{t('已保存的倍率配置无法读取。')}</AdminNotice>}
       </Card.Content>
       {action?.kind === 'edit' && ratios && (
         <RatioDialog row={action.row} ratios={ratios} pending={pending} onClose={closeAction} onConfirm={(name, value) => void commit(name, value)} />

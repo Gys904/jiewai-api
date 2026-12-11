@@ -90,34 +90,6 @@ func GetToken(c *gin.Context) {
 	return
 }
 
-func GetTokenStatus(c *gin.Context) {
-	tokenId := c.GetInt(ctxkey.TokenId)
-	userId := c.GetInt(ctxkey.Id)
-	token, err := model.GetTokenByIds(tokenId, userId)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
-		return
-	}
-	expiredAt := token.ExpiredTime
-	if expiredAt == -1 {
-		expiredAt = 0
-	}
-	remaining := json.Number(token.RemainingAmount.String())
-	if token.UnlimitedQuota {
-		remaining = "-1" // preserve the legacy credit summary sentinel
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"object":          "credit_summary",
-		"total_granted":   remaining,
-		"total_used":      0, // retained for legacy clients
-		"total_available": remaining,
-		"expires_at":      expiredAt * 1000,
-	})
-}
-
 type tokenWriteRequest struct {
 	model.Token
 	RemainingAmount optionalAmount  `json:"remaining_amount"`

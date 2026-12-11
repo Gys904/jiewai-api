@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -80,12 +81,125 @@ func TestUncommittedVersionServesOnlyHealthCheck(t *testing.T) {
 	}
 }
 
+const relayRecoveryTestVersion = "v1.0.3"
+
+func TestTrialRelayRecoveryWaitsForActivation(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		activate bool
+	}{
+		{name: "activate without normal traffic", activate: true},
+		{name: "stop before activation"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "updates")
+			if err := selfupdate.WriteState(dir, selfupdate.State{Active: &selfupdate.Package{Version: "v1.0.2"}}); err != nil {
+				t.Fatal(err)
+			}
+			manager := selfupdate.NewManager(dir, relayRecoveryTestVersion)
+			defer manager.Close()
+			started := make(chan struct{})
+			listener, cancel, exited := startRecoveryTestServer(t, manager, filepath.Join(dir, "ready.json"), func(ctx context.Context) {
+				close(started)
+				<-ctx.Done()
+			})
+
+			if status := servingTestStatus(t, listener, selfupdate.ReadinessPath); status != http.StatusOK {
+				t.Fatalf("trial readiness probe returned %d before activation", status)
+			}
+			select {
+			case <-started:
+				t.Fatal("trial started recovery before activation")
+			case <-time.After(250 * time.Millisecond):
+			}
+			if tt.activate {
+				if err := selfupdate.WriteState(dir, selfupdate.State{Active: &selfupdate.Package{Version: relayRecoveryTestVersion}}); err != nil {
+					t.Fatal(err)
+				}
+				waitForServerTestSignal(t, started, "activated trial did not start recovery without normal traffic")
+			}
+			cancel()
+			waitForServerTestExit(t, exited, 0)
+			if !tt.activate {
+				select {
+				case <-started:
+					t.Fatal("canceled trial started recovery without activation")
+				default:
+				}
+			}
+		})
+	}
+}
+
+func TestServingJoinsRelayRecovery(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		managed       bool
+		closeListener bool
+	}{
+		{name: "standalone signal"},
+		{name: "managed boot without ready file", managed: true},
+		{name: "listener failure", closeListener: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "updates")
+			var manager *selfupdate.Manager
+			// Standalone ignores even a stale readiness path that could not be written.
+			readyFile := filepath.Join(dir, "ready.json")
+			if tt.managed {
+				manager = selfupdate.NewManager(dir, relayRecoveryTestVersion)
+				defer manager.Close()
+				readyFile = ""
+			}
+			started, canceled := make(chan struct{}), make(chan struct{})
+			release := make(chan struct{})
+			released := false
+			defer func() {
+				if !released {
+					close(release)
+				}
+			}()
+			listener, cancel, exited := startRecoveryTestServer(t, manager, readyFile, func(ctx context.Context) {
+				close(started)
+				<-ctx.Done()
+				close(canceled)
+				<-release
+			})
+
+			waitForServerTestSignal(t, started, "normal boot waited for launcher activation")
+			if !tt.managed && !tt.closeListener {
+				if status := servingTestStatus(t, listener, selfupdate.ReadinessPath); status != http.StatusNoContent {
+					t.Fatalf("standalone server did not use the original handler, status=%d", status)
+				}
+			}
+			wantExit := 0
+			if tt.closeListener {
+				if err := listener.Close(); err != nil {
+					t.Fatal(err)
+				}
+				wantExit = 1
+			} else {
+				cancel()
+			}
+			waitForServerTestSignal(t, canceled, "server exit did not cancel recovery")
+			select {
+			case code := <-exited:
+				t.Fatalf("server returned %d before recovery stopped", code)
+			case <-time.After(25 * time.Millisecond):
+			}
+			close(release)
+			released = true
+			waitForServerTestExit(t, exited, wantExit)
+		})
+	}
+}
+
 func TestManagedShutdownWaitsForRelaySettlement(t *testing.T) {
 	release := make(chan struct{})
 	model.ScheduleRelaySettlement(context.Background(), func(context.Context) { <-release })
 	finished := make(chan struct{})
 	go func() {
-		shutdownManaged(&http.Server{}, time.Second)
+		shutdownHTTPServer(&http.Server{}, time.Second)
 		close(finished)
 	}()
 	select {
@@ -98,6 +212,59 @@ func TestManagedShutdownWaitsForRelaySettlement(t *testing.T) {
 	case <-finished:
 	case <-time.After(time.Second):
 		t.Fatal("shutdown did not finish after the settlement")
+	}
+}
+
+func startRecoveryTestServer(t *testing.T, manager *selfupdate.Manager, readyFile string, recoverCharges func(context.Context)) (net.Listener, context.CancelFunc, <-chan int) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		_ = listener.Close()
+	})
+	exited := make(chan int, 1)
+	go func() {
+		info := selfupdate.BuildInfo{Version: relayRecoveryTestVersion, Compatibility: selfupdate.Compatibility}
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+		exited <- serveHTTPListener(ctx, listener, handler, manager, readyFile, info, recoverCharges)
+	}()
+	return listener, cancel, exited
+}
+
+func servingTestStatus(t *testing.T, listener net.Listener, path string) int {
+	t.Helper()
+	client := &http.Client{Timeout: 2 * time.Second}
+	defer client.CloseIdleConnections()
+	response, err := client.Get("http://" + listener.Addr().String() + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	return response.StatusCode
+}
+
+func waitForServerTestSignal(t *testing.T, done <-chan struct{}, message string) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal(message)
+	}
+}
+
+func waitForServerTestExit(t *testing.T, exited <-chan int, want int) {
+	t.Helper()
+	select {
+	case got := <-exited:
+		if got != want {
+			t.Fatalf("server returned %d, want %d", got, want)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not exit after recovery stopped")
 	}
 }
 

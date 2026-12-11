@@ -272,8 +272,8 @@ func ResponseClaude2OpenAI(claudeResponse *Response) *openai.TextResponse {
 	return &fullTextResponse
 }
 
-func StreamHandler(c *gin.Context, resp *http.Response) (*model.ErrorWithStatusCode, *model.Usage) {
-	streamErr, usage := readClaudeStream(c, resp.Body)
+func StreamHandler(c *gin.Context, resp *http.Response, promptTokens int) (*model.ErrorWithStatusCode, *model.Usage) {
+	streamErr, usage := readClaudeStream(c, resp.Body, promptTokens)
 	closeErr := resp.Body.Close()
 	if streamErr != nil {
 		return streamErr, nil
@@ -293,11 +293,10 @@ type streamedTool struct {
 	hasArguments bool
 }
 
-func readClaudeStream(c *gin.Context, body io.Reader) (*model.ErrorWithStatusCode, *model.Usage) {
+func readClaudeStream(c *gin.Context, body io.Reader, promptTokens int) (*model.ErrorWithStatusCode, *model.Usage) {
 	created := helper.GetTimestamp()
 	scanner := adaptor.NewStreamScanner(body)
-	var usage model.Usage
-	var cache model.CacheUsage
+	var totals claudeUsageTotals
 	var modelName, id string
 	messageStopped := false
 	// Native indices count all content blocks, while OpenAI counts only tool calls.
@@ -311,7 +310,7 @@ stream:
 			continue
 		}
 
-		var event StreamResponse
+		var event meteredStreamResponse
 		if err := json.Unmarshal([]byte(data), &event); err != nil {
 			return openai.ErrorWrapper(err, "invalid_stream_event", http.StatusBadGateway), nil
 		}
@@ -324,6 +323,14 @@ stream:
 		case "message_stop":
 			messageStopped = true
 			break stream
+		case "message_start":
+			if event.Message != nil {
+				id = "chatcmpl-" + event.Message.Id
+				modelName = event.Message.Model
+				totals.merge(event.Message.Usage)
+			}
+		case "message_delta":
+			totals.merge(event.Usage)
 		case "content_block_start":
 			if event.ContentBlock != nil && event.ContentBlock.Type == "tool_use" {
 				tools[event.Index] = &streamedTool{index: nextToolIndex}
@@ -354,24 +361,7 @@ stream:
 			event.Delta = &Delta{Type: "input_json_delta", PartialJson: "{}"}
 		}
 
-		response, meta := StreamResponseClaude2OpenAI(&event)
-		if meta != nil {
-			if event.Type == "message_start" {
-				id = "chatcmpl-" + meta.Id
-				modelName = meta.Model
-			}
-			// Counters are cumulative, and later events may omit input tokens.
-			if meta.Usage.InputTokens > usage.PromptTokens {
-				usage.PromptTokens = meta.Usage.InputTokens
-			}
-			if meta.Usage.OutputTokens > usage.CompletionTokens {
-				usage.CompletionTokens = meta.Usage.OutputTokens
-			}
-			meta.Usage.mergeCache(&cache)
-			if meta.Usage.Speed != "" {
-				usage.ServiceTier = string(meta.Usage.Speed)
-			}
-		}
+		response, _ := StreamResponseClaude2OpenAI(&event.StreamResponse)
 		if response == nil || (event.Type == "message_delta" && response.Choices[0].FinishReason == nil) {
 			continue
 		}
@@ -396,10 +386,9 @@ stream:
 	if len(tools) > 0 {
 		return openai.ErrorWrapper(fmt.Errorf("Anthropic stream stopped before a tool block finished"), "incomplete_stream", http.StatusBadGateway), nil
 	}
-	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
-	usage.Cache = &cache
+	usage := totals.billingUsage(promptTokens)
 	usage.RequestIncomplete = id == ""
-	return nil, &usage
+	return nil, usage
 }
 
 func claudeStreamError(upstream Error) *model.ErrorWithStatusCode {
@@ -432,7 +421,7 @@ func Handler(c *gin.Context, resp *http.Response, promptTokens int, modelName st
 	if err != nil {
 		return openai.ErrorWrapper(err, "close_response_body_failed", http.StatusInternalServerError), nil
 	}
-	var claudeResponse Response
+	var claudeResponse meteredResponse
 	err = json.Unmarshal(responseBody, &claudeResponse)
 	if err != nil {
 		return openai.ErrorWrapper(err, "unmarshal_response_body_failed", http.StatusInternalServerError), nil
@@ -448,19 +437,13 @@ func Handler(c *gin.Context, resp *http.Response, promptTokens int, modelName st
 			StatusCode: resp.StatusCode,
 		}, nil
 	}
-	fullTextResponse := ResponseClaude2OpenAI(&claudeResponse)
+	fullTextResponse := ResponseClaude2OpenAI(&claudeResponse.Response)
 	fullTextResponse.Model = modelName
-	var cache model.CacheUsage
-	claudeResponse.Usage.mergeCache(&cache)
-	usage := model.Usage{
-		PromptTokens:      claudeResponse.Usage.InputTokens,
-		CompletionTokens:  claudeResponse.Usage.OutputTokens,
-		TotalTokens:       claudeResponse.Usage.InputTokens + claudeResponse.Usage.OutputTokens,
-		Cache:             &cache,
-		RequestIncomplete: claudeResponse.StopReason == nil || *claudeResponse.StopReason == "",
-		ServiceTier:       string(claudeResponse.Usage.Speed),
-	}
-	fullTextResponse.Usage = usage
+	var totals claudeUsageTotals
+	totals.merge(claudeResponse.Usage)
+	usage := totals.billingUsage(promptTokens)
+	usage.RequestIncomplete = claudeResponse.StopReason == nil || *claudeResponse.StopReason == ""
+	fullTextResponse.Usage = *usage
 	jsonResponse, err := json.Marshal(fullTextResponse)
 	if err != nil {
 		return openai.ErrorWrapper(err, "marshal_response_body_failed", http.StatusInternalServerError), nil
@@ -470,7 +453,7 @@ func Handler(c *gin.Context, resp *http.Response, promptTokens int, modelName st
 	if _, err := c.Writer.Write(jsonResponse); err != nil {
 		return openai.ErrorWrapper(err, "write_response_body_failed", http.StatusInternalServerError), nil
 	}
-	return nil, &usage
+	return nil, usage
 }
 
 func handleNativeMessage(c *gin.Context, resp *http.Response, meta *meta.Meta) (*model.Usage, *model.ErrorWithStatusCode) {
@@ -497,8 +480,8 @@ func handleNativeMessage(c *gin.Context, resp *http.Response, meta *meta.Meta) (
 		message.Content == nil || !message.validContent() || strings.TrimSpace(message.StopReason) == "" {
 		return nil, openai.ErrorWrapper(fmt.Errorf("Anthropic did not return a complete message"), "invalid_anthropic_message", http.StatusBadGateway)
 	}
-	var totals nativeUsageTotals
-	if err := totals.merge(message.Usage); err != nil {
+	var totals claudeUsageTotals
+	if err := totals.mergeNative(message.Usage); err != nil {
 		return nil, openai.ErrorWrapper(err, "invalid_anthropic_message", http.StatusBadGateway)
 	}
 	var output strings.Builder
@@ -551,7 +534,7 @@ func handleNativeStream(c *gin.Context, resp *http.Response, meta *meta.Meta) (*
 type nativeStreamState struct {
 	started    bool
 	openBlocks map[int]struct{}
-	usage      nativeUsageTotals
+	usage      claudeUsageTotals
 	output     strings.Builder
 }
 
@@ -640,7 +623,7 @@ func (s *nativeStreamState) apply(event nativeStreamEvent) error {
 			(message.Type != "" && message.Type != "message") || message.Error != nil || !message.validContent() {
 			return fmt.Errorf("invalid Anthropic message_start")
 		}
-		if err := s.usage.merge(message.Usage); err != nil {
+		if err := s.usage.mergeNative(message.Usage); err != nil {
 			return err
 		}
 		s.started = true
@@ -660,7 +643,7 @@ func (s *nativeStreamState) apply(event nativeStreamEvent) error {
 		if err := json.Unmarshal(event.Usage, &usage); err != nil {
 			return err
 		}
-		if err := s.usage.merge(usage); err != nil {
+		if err := s.usage.mergeNative(usage); err != nil {
 			return err
 		}
 		if s.usage.output != nil {
@@ -720,21 +703,18 @@ func (block nativeContent) appendOutput(output *strings.Builder) {
 	}
 }
 
-type nativeUsageTotals struct {
+type claudeUsageTotals struct {
 	input, output *int
 	cache         model.CacheUsage
 	speed         string
 }
 
-func (u *nativeUsageTotals) merge(latest *nativeUsage) error {
+func (u *claudeUsageTotals) merge(latest *nativeUsage) {
 	if latest == nil {
-		return nil
+		return
 	}
-	if (latest.Input != nil && *latest.Input < 0) || (latest.Output != nil && *latest.Output < 0) {
-		return fmt.Errorf("Anthropic returned a negative token count")
-	}
-	// Later deltas may omit counters. Reported counts are cumulative.
-	if latest.Input != nil && (u.input == nil || *latest.Input > *u.input) {
+	// Reported counts are cumulative. Preserve explicit zero and reject a negative input.
+	if latest.Input != nil && (u.input == nil || (*u.input >= 0 && (*latest.Input < 0 || *latest.Input > *u.input))) {
 		u.input = latest.Input
 	}
 	if latest.Output != nil && (u.output == nil || *latest.Output > *u.output) {
@@ -744,19 +724,85 @@ func (u *nativeUsageTotals) merge(latest *nativeUsage) error {
 	if latest.Speed != "" {
 		u.speed = string(latest.Speed)
 	}
+}
+
+func (u *claudeUsageTotals) mergeNative(latest *nativeUsage) error {
+	if latest != nil && ((latest.Input != nil && *latest.Input < 0) || (latest.Output != nil && *latest.Output < 0)) {
+		return fmt.Errorf("Anthropic returned a negative token count")
+	}
+	u.merge(latest)
 	return nil
 }
 
-func (u *nativeUsageTotals) relayUsage(meta *meta.Meta, output string) (*model.Usage, error) {
-	usage := &model.Usage{Estimated: u.input == nil || u.output == nil, Cache: &u.cache, ServiceTier: u.speed}
+func (u *claudeUsageTotals) contextInput(promptEstimate int) *model.InputContext {
+	context := &model.InputContext{IndependentCache: true}
+	if u.input != nil {
+		context.Tokens = int64(*u.input)
+		if context.Tokens < 0 {
+			return context
+		}
+	}
+
+	estimated := u.input == nil
+	counts := [...]*model.CacheTokenCount{u.cache.ReadTokens, u.cache.ShortWriteTokens, u.cache.LongWriteTokens}
+	if total := u.cache.WriteTokens; total != nil {
+		if *total >= 0 {
+			// The aggregate already contains both TTLs, even if their details are inconsistent.
+			counts[1], counts[2] = total, nil
+		} else if counts[1] == nil && counts[2] == nil {
+			estimated = true
+		}
+	}
+	for _, count := range counts {
+		if count == nil {
+			continue
+		}
+		if *count < 0 {
+			estimated = true
+			continue
+		}
+		if int64(*count) > math.MaxInt64-context.Tokens {
+			context.Tokens = -1
+			return context
+		}
+		context.Tokens += int64(*count)
+	}
+	if estimated {
+		if promptEstimate < 0 {
+			context.Tokens = -1
+			return context
+		}
+		// The request estimate covers the whole prompt. Reported counts provide a lower bound.
+		if int64(promptEstimate) > context.Tokens {
+			context.Tokens = int64(promptEstimate)
+		}
+		context.Estimated = true
+		context.MissingPrompt = u.input == nil
+	}
+	return context
+}
+
+func (u *claudeUsageTotals) billingUsage(promptEstimate int) *model.Usage {
+	usage := &model.Usage{Cache: &u.cache, ServiceTier: u.speed, ContextInput: u.contextInput(promptEstimate)}
 	if u.input != nil {
 		usage.PromptTokens = *u.input
-	} else {
-		usage.PromptTokens = meta.PromptTokens
 	}
 	if u.output != nil {
 		usage.CompletionTokens = *u.output
-	} else if output != "" {
+	}
+	if usage.PromptTokens >= 0 && usage.CompletionTokens >= 0 && usage.PromptTokens <= math.MaxInt-usage.CompletionTokens {
+		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+	}
+	return usage
+}
+
+func (u *claudeUsageTotals) relayUsage(meta *meta.Meta, output string) (*model.Usage, error) {
+	usage := u.billingUsage(meta.PromptTokens)
+	usage.Estimated = u.input == nil || u.output == nil
+	if u.input == nil {
+		usage.PromptTokens = meta.PromptTokens
+	}
+	if u.output == nil && output != "" {
 		usage.CompletionTokens = openai.CountTokenText(output, meta.ActualModelName)
 	}
 	if usage.PromptTokens > math.MaxInt-usage.CompletionTokens {

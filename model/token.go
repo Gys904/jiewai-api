@@ -141,15 +141,33 @@ func (t *Token) Insert() error {
 // Update only writes the remaining amount and limit mode when explicitly supplied.
 func (t *Token) Update(remaining *money.Amount, unlimited *bool) error {
 	fields := []string{"name", "expired_time", "models", "subnet"}
-	if remaining != nil {
-		t.RemainingAmount = *remaining
-		fields = append(fields, "remaining_amount")
-	}
 	if unlimited != nil {
 		t.UnlimitedQuota = *unlimited
 		fields = append(fields, "unlimited_quota")
 	}
-	return DB.Model(t).Select(fields).Updates(t).Error
+	if remaining == nil {
+		return DB.Model(t).Select(fields).Updates(t).Error
+	}
+	requested := *remaining
+	fields = append(fields, "remaining_amount")
+	return walletTransaction(DB, func(tx *gorm.DB) error {
+		// Match the relay's lock order when changing refundable funds.
+		if _, err := readUserBalance(lockWalletRow(tx), t.UserId); err != nil {
+			return err
+		}
+		token, err := lockChargeToken(tx, t.UserId, t.Id)
+		if err != nil {
+			return err
+		}
+		if token == nil {
+			return gorm.ErrRecordNotFound
+		}
+		if err := checkRelayRefundHeadroom(tx, t.UserId, t.Id, requested); err != nil {
+			return err
+		}
+		t.RemainingAmount = requested
+		return tx.Model(t).Select(fields).Updates(t).Error
+	})
 }
 
 // SelectUpdate updates only the status of the token.
@@ -159,13 +177,6 @@ func (t *Token) SelectUpdate() error {
 
 func (t *Token) Delete() error {
 	return DB.Delete(t).Error
-}
-
-func (t *Token) GetModels() string {
-	if t == nil || t.Models == nil {
-		return ""
-	}
-	return *t.Models
 }
 
 func DeleteTokenById(id int, userId int) (err error) {

@@ -213,25 +213,23 @@ func countImageTokens(url string, detail string, model string) (_ int, err error
 	}
 }
 
-func CountTokenInput(input any, model string) int {
-	switch v := input.(type) {
-	case string:
-		return CountTokenText(v, model)
-	case []string:
-		text := ""
-		for _, s := range v {
-			text += s
-		}
-		return CountTokenText(text, model)
+func CountTokenInput(input any, modelName string) int {
+	texts, ok := input.([]string)
+	if !ok {
+		texts = (model.GeneralOpenAIRequest{Input: input}).ParseInput()
 	}
-	return 0
+	if len(texts) == 0 {
+		return 0
+	}
+	tokenEncoder := getTokenEncoder(modelName)
+	tokenNum := 0
+	for _, text := range texts {
+		tokenNum += getTokenNum(tokenEncoder, text)
+	}
+	return tokenNum
 }
 
 func CountTokenText(text string, model string) int {
 	tokenEncoder := getTokenEncoder(model)
 	return getTokenNum(tokenEncoder, text)
-}
-
-func CountToken(text string) int {
-	return CountTokenInput(text, "gpt-3.5-turbo")
 }

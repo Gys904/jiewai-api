@@ -66,25 +66,35 @@ type LogAttempt struct {
 }
 
 type LogBilling struct {
-	Status               string       `json:"status"`
-	Mode                 string       `json:"mode,omitempty"`
-	UsageSource          string       `json:"usage_source,omitempty"`
-	Quantity             *int64       `json:"quantity,omitempty"`
-	InputTokens          int          `json:"input_tokens"`
-	OutputTokens         int          `json:"output_tokens"`
-	CacheReadTokens      *int64       `json:"cache_read_tokens,omitempty"`
-	CacheWriteTokens     *int64       `json:"cache_write_tokens,omitempty"`
-	CacheLongWriteTokens *int64       `json:"cache_long_write_tokens,omitempty"`
-	CacheLongWriteTTL    string       `json:"cache_long_write_ttl,omitempty"`
-	OutboundTier         string       `json:"outbound_tier,omitempty"`
-	UpstreamTier         string       `json:"upstream_tier,omitempty"`
-	BilledTier           string       `json:"billed_tier,omitempty"`
-	ReservedAmount       money.Amount `json:"reserved_amount"`
-	AdditionalAmount     money.Amount `json:"additional_amount"`
-	RefundedAmount       money.Amount `json:"refunded_amount"`
-	SettledAmount        money.Amount `json:"settled_amount"`
-	Prices               *LogPrices   `json:"prices,omitempty"`
-	Note                 string       `json:"note,omitempty"`
+	Status               string             `json:"status"`
+	Mode                 string             `json:"mode,omitempty"`
+	UsageSource          string             `json:"usage_source,omitempty"`
+	Quantity             *int64             `json:"quantity,omitempty"`
+	InputTokens          int                `json:"input_tokens"`
+	OutputTokens         int                `json:"output_tokens"`
+	CacheReadTokens      *int64             `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens     *int64             `json:"cache_write_tokens,omitempty"`
+	CacheLongWriteTokens *int64             `json:"cache_long_write_tokens,omitempty"`
+	CacheLongWriteTTL    string             `json:"cache_long_write_ttl,omitempty"`
+	OutboundTier         string             `json:"outbound_tier,omitempty"`
+	UpstreamTier         string             `json:"upstream_tier,omitempty"`
+	BilledTier           string             `json:"billed_tier,omitempty"`
+	Context              *LogBillingContext `json:"context,omitempty"`
+	ReservedAmount       money.Amount       `json:"reserved_amount"`
+	AdditionalAmount     money.Amount       `json:"additional_amount"`
+	RefundedAmount       money.Amount       `json:"refunded_amount"`
+	SettledAmount        money.Amount       `json:"settled_amount"`
+	Prices               *LogPrices         `json:"prices,omitempty"`
+	Note                 string             `json:"note,omitempty"`
+}
+
+// LogBillingContext records the full input used to select the price interval.
+// The lower bound is inclusive; an omitted upper bound means there is none.
+type LogBillingContext struct {
+	InputTokens    int64  `json:"input_tokens"`
+	Source         string `json:"source"`
+	MinInputTokens int64  `json:"min_input_tokens"`
+	MaxInputTokens *int64 `json:"max_input_tokens,omitempty"`
 }
 
 type LogPrices struct {
@@ -242,27 +252,6 @@ func SumLogAmount(filter LogFilter, userId *int) (money.Amount, error) {
 		return 0, err
 	}
 	return money.Amount(atoms), nil
-}
-
-func SumUsedToken(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string) (token int) {
-	tx := LOG_DB.Table("logs").Select("COALESCE(SUM(prompt_tokens), 0) + COALESCE(SUM(completion_tokens), 0)")
-	if username != "" {
-		tx = tx.Where("username = ?", username)
-	}
-	if tokenName != "" {
-		tx = tx.Where("token_name = ?", tokenName)
-	}
-	if startTimestamp != 0 {
-		tx = tx.Where("created_at >= ?", startTimestamp)
-	}
-	if endTimestamp != 0 {
-		tx = tx.Where("created_at <= ?", endTimestamp)
-	}
-	if modelName != "" {
-		tx = tx.Where("model_name = ?", modelName)
-	}
-	tx.Where("type = ?", LogTypeConsume).Scan(&token)
-	return token
 }
 
 func ListRuntimeLogs(requestId string) ([]*Log, error) {

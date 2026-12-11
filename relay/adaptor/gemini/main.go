@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"sort"
 	"strings"
@@ -290,37 +291,56 @@ func (u *ChatUsageMetadata) update(latest ChatUsageMetadata) {
 	}
 }
 
+func checkedTokenSum(first, second int) int {
+	if first < 0 || second < 0 || first > math.MaxInt-second {
+		return -1
+	}
+	return first + second
+}
+
 func (u ChatUsageMetadata) toOpenAI(promptTokens int, modelName, output string) model.Usage {
-	usage := model.Usage{PromptTokens: promptTokens, Estimated: u.PromptTokenCount == nil}
+	usage := model.Usage{Estimated: u.PromptTokenCount == nil}
 	if u.PromptTokenCount != nil {
-		usage.PromptTokens = *u.PromptTokenCount
+		promptTokens = *u.PromptTokenCount
 	}
+	toolTokens := 0
 	if u.ToolUsePromptTokenCount != nil {
-		usage.PromptTokens += *u.ToolUsePromptTokenCount
+		toolTokens = *u.ToolUsePromptTokenCount
 	}
+	usage.PromptTokens = checkedTokenSum(promptTokens, toolTokens)
+	contextEstimated := u.PromptTokenCount == nil && usage.PromptTokens >= 0
+	usage.ContextInput = &model.InputContext{Tokens: int64(usage.PromptTokens), Estimated: contextEstimated, MissingPrompt: contextEstimated}
+
 	thoughtTokens := 0
 	if u.ThoughtsTokenCount != nil {
 		thoughtTokens = *u.ThoughtsTokenCount
 		usage.CompletionTokensDetails = &model.CompletionTokensDetails{ReasoningTokens: thoughtTokens}
 	}
 	if u.CandidatesTokenCount != nil {
-		usage.CompletionTokens = *u.CandidatesTokenCount + thoughtTokens
-		if u.PromptTokenCount == nil && u.TotalTokenCount != nil && *u.TotalTokenCount >= usage.CompletionTokens {
+		usage.CompletionTokens = checkedTokenSum(*u.CandidatesTokenCount, thoughtTokens)
+		if u.PromptTokenCount == nil && toolTokens >= 0 && usage.CompletionTokens >= 0 &&
+			u.TotalTokenCount != nil && *u.TotalTokenCount >= usage.CompletionTokens {
 			usage.PromptTokens = *u.TotalTokenCount - usage.CompletionTokens
 			usage.Estimated = false
+			// Use the observed remainder when it can account for all known tool input.
+			if usage.PromptTokens >= toolTokens {
+				*usage.ContextInput = model.InputContext{Tokens: int64(usage.PromptTokens)}
+			}
 		}
-	} else if u.PromptTokenCount != nil && u.TotalTokenCount != nil && *u.TotalTokenCount >= usage.PromptTokens+thoughtTokens {
+	} else if known := checkedTokenSum(usage.PromptTokens, thoughtTokens); u.PromptTokenCount != nil &&
+		u.TotalTokenCount != nil && known >= 0 && *u.TotalTokenCount >= known {
 		usage.CompletionTokens = *u.TotalTokenCount - usage.PromptTokens
 	} else {
 		usage.Estimated = true
 		usage.CompletionTokens = thoughtTokens
-		if output != "" {
-			usage.CompletionTokens += openai.CountTokenText(output, modelName)
+		if output != "" && thoughtTokens >= 0 {
+			usage.CompletionTokens = checkedTokenSum(thoughtTokens, openai.CountTokenText(output, modelName))
 		}
 	}
-	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	if u.TotalTokenCount != nil {
 		usage.TotalTokens = *u.TotalTokenCount
+	} else if total := checkedTokenSum(usage.PromptTokens, usage.CompletionTokens); total >= 0 {
+		usage.TotalTokens = total
 	}
 	if cached := u.CachedContentTokenCount; cached != nil {
 		// Tool-use prompts are included in billing input but are outside the cache subset.
@@ -706,19 +726,34 @@ func isGeminiStreamError(frame string) bool {
 	return name == "error"
 }
 
-func embeddingResponseGemini2OpenAI(response *EmbeddingResponse) *openai.EmbeddingResponse {
+func embeddingResponseGemini2OpenAI(response *EmbeddingResponse, promptTokens int) *openai.EmbeddingResponse {
 	openAIEmbeddingResponse := openai.EmbeddingResponse{
 		Object: "list",
 		Data:   make([]openai.EmbeddingResponseItem, 0, len(response.Embeddings)),
 		Model:  "gemini-embedding",
-		Usage:  model.Usage{TotalTokens: 0},
 	}
+	hasVector := false
 	for _, item := range response.Embeddings {
+		hasVector = hasVector || len(item.Values) > 0
 		openAIEmbeddingResponse.Data = append(openAIEmbeddingResponse.Data, openai.EmbeddingResponseItem{
 			Object:    `embedding`,
 			Index:     0,
 			Embedding: item.Values,
 		})
+	}
+	if !hasVector {
+		openAIEmbeddingResponse.RequestIncomplete = true
+		return &openAIEmbeddingResponse
+	}
+	count := response.UsageMetadata.PromptTokenCount
+	estimated := count == nil || *count < 0
+	if !estimated {
+		promptTokens = *count
+	}
+	openAIEmbeddingResponse.Usage = model.Usage{
+		PromptTokens: promptTokens,
+		TotalTokens:  promptTokens,
+		Estimated:    estimated,
 	}
 	return &openAIEmbeddingResponse
 }
@@ -927,7 +962,7 @@ func Handler(c *gin.Context, resp *http.Response, promptTokens int, modelName st
 	return nil, &usage
 }
 
-func EmbeddingHandler(c *gin.Context, resp *http.Response) (*model.ErrorWithStatusCode, *model.Usage) {
+func EmbeddingHandler(c *gin.Context, resp *http.Response, promptTokens int) (*model.ErrorWithStatusCode, *model.Usage) {
 	var geminiEmbeddingResponse EmbeddingResponse
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -952,7 +987,7 @@ func EmbeddingHandler(c *gin.Context, resp *http.Response) (*model.ErrorWithStat
 			StatusCode: resp.StatusCode,
 		}, nil
 	}
-	fullTextResponse := embeddingResponseGemini2OpenAI(&geminiEmbeddingResponse)
+	fullTextResponse := embeddingResponseGemini2OpenAI(&geminiEmbeddingResponse, promptTokens)
 	jsonResponse, err := json.Marshal(fullTextResponse)
 	if err != nil {
 		return openai.ErrorWrapper(err, "marshal_response_body_failed", http.StatusInternalServerError), nil

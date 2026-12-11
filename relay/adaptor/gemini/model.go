@@ -1,5 +1,7 @@
 package gemini
 
+import "encoding/json"
+
 type ChatRequest struct {
 	Contents          []ChatContent        `json:"contents"`
 	SafetySettings    []ChatSafetySettings `json:"safety_settings,omitempty"`
@@ -25,8 +27,24 @@ type EmbeddingData struct {
 }
 
 type EmbeddingResponse struct {
-	Embeddings []EmbeddingData `json:"embeddings"`
-	Error      *Error          `json:"error,omitempty"`
+	Embeddings    []EmbeddingData        `json:"embeddings"`
+	UsageMetadata EmbeddingUsageMetadata `json:"usageMetadata"`
+	Error         *Error                 `json:"error,omitempty"`
+}
+
+type EmbeddingUsageMetadata struct {
+	PromptTokenCount *int `json:"promptTokenCount"`
+}
+
+func (u *EmbeddingUsageMetadata) UnmarshalJSON(data []byte) error {
+	// Malformed optional usage must not discard the returned vectors.
+	type plain EmbeddingUsageMetadata
+	var decoded plain
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		decoded = plain{}
+	}
+	*u = EmbeddingUsageMetadata(decoded)
+	return nil
 }
 
 type Error struct {

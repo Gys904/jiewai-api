@@ -146,12 +146,5 @@ func run(build selfupdate.BuildInfo) int {
 		port = strconv.Itoa(*common.Port)
 	}
 	logger.SysLogf("server started on http://localhost:%s", port)
-	if managed {
-		return serveManaged(":"+port, server, updates, readyFile, build)
-	}
-	if err := server.Run(":" + port); err != nil {
-		logger.FatalLog("failed to start HTTP server: " + err.Error())
-		return 1
-	}
-	return 0
+	return serveHTTP(":"+port, server, updates, readyFile, build)
 }

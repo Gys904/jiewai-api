@@ -233,6 +233,9 @@ func (user *User) UpdateAsAdmin(updatePassword bool, balance *money.Amount) (pre
 			if _, err := money.Sub(requestedBalance, previousBalance); err != nil {
 				return err
 			}
+			if err := checkRelayRefundHeadroom(tx, user.Id, 0, requestedBalance); err != nil {
+				return err
+			}
 			if err := user.updateProfile(tx); err != nil {
 				return err
 			}
@@ -250,8 +253,13 @@ func (user *User) UpdateAsAdmin(updatePassword bool, balance *money.Amount) (pre
 			if err != nil {
 				return err
 			}
-			_, err = money.Sub(persistedBalance, previousBalance)
-			return err
+			if _, err := money.Sub(persistedBalance, previousBalance); err != nil {
+				return err
+			}
+			if persistedBalance != requestedBalance {
+				return checkRelayRefundHeadroom(tx, user.Id, 0, persistedBalance)
+			}
+			return nil
 		})
 	}
 	if err != nil {
@@ -504,6 +512,9 @@ func creditUserBalance(tx *gorm.DB, id int, amount money.Amount) (userBalanceCha
 	if err != nil {
 		return userBalanceChange{}, err
 	}
+	if err := checkRelayRefundHeadroom(tx, id, 0, updated); err != nil {
+		return userBalanceChange{}, err
+	}
 	if err := requireWalletWrite(tx.Model(&User{}).Where("id = ?", id).Update("balance", updated)); err != nil {
 		return userBalanceChange{}, err
 	}
@@ -514,6 +525,11 @@ func creditUserBalance(tx *gorm.DB, id int, amount money.Amount) (userBalanceCha
 	delta, err := money.Sub(after, before)
 	if err != nil {
 		return userBalanceChange{}, err
+	}
+	if after != updated {
+		if err := checkRelayRefundHeadroom(tx, id, 0, after); err != nil {
+			return userBalanceChange{}, err
+		}
 	}
 	return userBalanceChange{before: before, after: after, delta: delta}, nil
 }

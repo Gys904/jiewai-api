@@ -12,6 +12,8 @@ import (
 	billingratio "jiewai-api/relay/billing/ratio"
 )
 
+const groupRatioOption = "GroupRatio"
+
 type Option struct {
 	Key   string `json:"key" gorm:"primaryKey"`
 	Value string `json:"value"`
@@ -26,6 +28,10 @@ func AllOption() ([]*Option, error) {
 
 func InitOptionMap() {
 	config.OptionMapRWMutex.Lock()
+	groupRatioValue, ok := config.OptionMap[groupRatioOption]
+	if !ok {
+		groupRatioValue = billingratio.GroupRatio2JSONString()
+	}
 	config.OptionMap = make(map[string]string)
 	config.OptionMap["PasswordLoginEnabled"] = strconv.FormatBool(config.PasswordLoginEnabled)
 	config.OptionMap["PasswordRegisterEnabled"] = strconv.FormatBool(config.PasswordRegisterEnabled)
@@ -70,7 +76,7 @@ func InitOptionMap() {
 	config.OptionMap["InviteeBonus"] = config.InviteeBonus.String()
 	config.OptionMap["LowBalanceThreshold"] = config.LowBalanceThreshold.String()
 	config.OptionMap["ReservationTokenBuffer"] = strconv.FormatInt(config.ReservationTokenBuffer, 10)
-	config.OptionMap["GroupRatio"] = billingratio.GroupRatio2JSONString()
+	config.OptionMap[groupRatioOption] = groupRatioValue
 	config.OptionMap["TopUpLink"] = config.TopUpLink
 	config.OptionMap["ChatLink"] = config.ChatLink
 	config.OptionMap["RetryTimes"] = strconv.Itoa(config.RetryTimes)
@@ -184,6 +190,12 @@ func validateOption(key string, value string) error {
 }
 
 func UpdateOption(key string, value string) error {
+	if key == groupRatioOption {
+		// A reload must not publish an older database snapshot after this write.
+		modelPriceWriteMu.Lock()
+		defer modelPriceWriteMu.Unlock()
+		return updateGroupRatioOption(value, true)
+	}
 	if err := validateOption(key, value); err != nil {
 		return err
 	}
@@ -206,7 +218,31 @@ func UpdateOption(key string, value string) error {
 	return updateOptionMap(key, value)
 }
 
-func updateOptionMap(key string, value string) (err error) {
+// Both the update and the database reload call this with modelPriceWriteMu held.
+func updateGroupRatioOption(value string, save bool) error {
+	publish, err := billingratio.PrepareGroupRatioUpdate(value)
+	if err != nil {
+		return err
+	}
+	if save {
+		if err := DB.Save(&Option{Key: groupRatioOption, Value: value}).Error; err != nil {
+			return err
+		}
+	}
+	config.OptionMapRWMutex.Lock()
+	defer config.OptionMapRWMutex.Unlock()
+	if config.OptionMap == nil {
+		config.OptionMap = make(map[string]string)
+	}
+	publish()
+	config.OptionMap[groupRatioOption] = value
+	return nil
+}
+
+func updateOptionMap(key string, value string) error {
+	if key == groupRatioOption {
+		return updateGroupRatioOption(value, false)
+	}
 	if err := validateOption(key, value); err != nil {
 		return err
 	}
@@ -310,8 +346,6 @@ func updateOptionMap(key string, value string) (err error) {
 		config.ReservationTokenBuffer, _ = strconv.ParseInt(value, 10, 64)
 	case "RetryTimes":
 		config.RetryTimes, _ = strconv.Atoi(value)
-	case "GroupRatio":
-		err = billingratio.UpdateGroupRatioByJSONString(value)
 	case "TopUpLink":
 		config.TopUpLink = value
 	case "ChatLink":
@@ -319,5 +353,5 @@ func updateOptionMap(key string, value string) (err error) {
 	case "ChannelDisableThreshold":
 		config.ChannelDisableThreshold, _ = strconv.ParseFloat(value, 64)
 	}
-	return err
+	return nil
 }

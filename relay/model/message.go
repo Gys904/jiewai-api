@@ -9,11 +9,6 @@ type Message struct {
 	ToolCallId       string  `json:"tool_call_id,omitempty"`
 }
 
-func (m Message) IsStringContent() bool {
-	_, ok := m.Content.(string)
-	return ok
-}
-
 func (m Message) StringContent() string {
 	content, ok := m.Content.(string)
 	if ok {

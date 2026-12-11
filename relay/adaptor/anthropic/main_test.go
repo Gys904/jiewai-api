@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -122,7 +124,7 @@ data: {"type":"message_stop"}
 `
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
-	respErr, usage := StreamHandler(c, &http.Response{Body: io.NopCloser(strings.NewReader(stream))})
+	respErr, usage := StreamHandler(c, &http.Response{Body: io.NopCloser(strings.NewReader(stream))}, 99)
 	if respErr != nil {
 		t.Fatalf("unexpected stream error: %+v", respErr)
 	}
@@ -192,14 +194,105 @@ func TestClaudeServiceTier(t *testing.T) {
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
 			resp := &http.Response{Body: io.NopCloser(strings.NewReader(start + delta + stop))}
-			err, usage := StreamHandler(c, resp)
-			if err != nil || usage == nil || usage.ServiceTier != tt.tier || usage.Cache == nil || usage.Cache.ReadTokens == nil || *usage.Cache.ReadTokens != 5 {
+			err, usage := StreamHandler(c, resp, 99)
+			if err != nil || usage == nil || usage.ServiceTier != tt.tier || usage.Cache == nil || usage.Cache.ReadTokens == nil || *usage.Cache.ReadTokens != 5 ||
+				usage.ContextInput == nil || *usage.ContextInput != (model.InputContext{Tokens: 15, IndependentCache: true}) {
 				t.Fatalf("usage = %+v, error = %v", usage, err)
 			}
 			if strings.Contains(w.Body.String(), `"service_tier"`) || strings.Contains(w.Body.String(), `"speed"`) {
 				t.Fatalf("internal tier was forwarded: %s", w.Body)
 			}
 		})
+	}
+}
+
+func TestClaudeContextInput(t *testing.T) {
+	const estimate = 40
+	for _, tt := range []struct {
+		name, usage string
+		prompt      int
+		context     model.InputContext
+	}{
+		{
+			name: "write aggregate takes precedence over an inconsistent split",
+			usage: `"input_tokens":10,"cache_read_input_tokens":15,"cache_creation_input_tokens":25,` +
+				`"cache_creation":{"ephemeral_5m_input_tokens":100,"ephemeral_1h_input_tokens":200}`,
+			prompt:  10,
+			context: model.InputContext{Tokens: 50},
+		},
+		{
+			name: "TTL parts from a missing aggregate are counted once",
+			usage: `"input_tokens":0,"cache_read_input_tokens":15,` +
+				`"cache_creation":{"ephemeral_5m_input_tokens":20,"ephemeral_1h_input_tokens":30}`,
+			context: model.InputContext{Tokens: 65},
+		},
+		{
+			name: "valid TTL parts replace an invalid aggregate",
+			usage: `"input_tokens":10,"cache_read_input_tokens":5,"cache_creation_input_tokens":-1,` +
+				`"cache_creation":{"ephemeral_5m_input_tokens":3,"ephemeral_1h_input_tokens":4}`,
+			prompt:  10,
+			context: model.InputContext{Tokens: 22},
+		},
+		{
+			name: "unknown cache uses estimate or valid lower bound",
+			usage: `"input_tokens":10,"cache_read_input_tokens":"unavailable","cache_creation_input_tokens":-7,` +
+				`"cache_creation":{"ephemeral_5m_input_tokens":50,"ephemeral_1h_input_tokens":-2}`,
+			prompt:  10,
+			context: model.InputContext{Tokens: 60, Estimated: true},
+		},
+		{
+			name:    "missing ordinary counter estimates the full prompt",
+			usage:   `"cache_read_input_tokens":15,"cache_creation_input_tokens":5`,
+			context: model.InputContext{Tokens: estimate, Estimated: true, MissingPrompt: true},
+		},
+		{
+			name:    "invalid cache without known additions uses estimate",
+			usage:   `"input_tokens":12,"cache_creation":false`,
+			prompt:  12,
+			context: model.InputContext{Tokens: estimate, Estimated: true},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.context.IndependentCache = true
+			for _, mode := range []int{relaymode.ChatCompletions, relaymode.AnthropicMessages} {
+				w := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(w)
+				body := `{"type":"message","id":"msg_context","content":[],"stop_reason":"end_turn","usage":{"output_tokens":3,` + tt.usage + `}}`
+				resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}
+				usage, err := (&Adaptor{}).DoResponse(c, resp, &meta.Meta{Mode: mode, PromptTokens: estimate})
+				wantPrompt := tt.prompt
+				if mode == relaymode.AnthropicMessages {
+					if tt.context.MissingPrompt {
+						wantPrompt = estimate
+					}
+					if w.Body.String() != body {
+						t.Fatalf("native body changed: %q", w.Body.String())
+					}
+				}
+				if err != nil || usage == nil || usage.ContextInput == nil || *usage.ContextInput != tt.context ||
+					usage.PromptTokens != wantPrompt || usage.CompletionTokens != 3 {
+					t.Fatalf("mode %d: usage = %+v, error = %v, want legacy prompt %d and context %+v", mode, usage, err, wantPrompt, tt.context)
+				}
+			}
+		})
+	}
+}
+
+func TestClaudeContextOverflow(t *testing.T) {
+	if strconv.IntSize != 64 {
+		t.Skip("fixture requires 64-bit provider token counters")
+	}
+	for _, split := range []string{
+		`"input_tokens":1,"cache_read_input_tokens":` + strconv.FormatInt(math.MaxInt64, 10),
+		`"input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":` + strconv.FormatInt(math.MaxInt64, 10) + `,"ephemeral_1h_input_tokens":1}`,
+	} {
+		body := `{"type":"message","id":"msg_context","content":[],"stop_reason":"end_turn","usage":{"output_tokens":0,` + split + `}}`
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}
+		usage, err := (&Adaptor{}).DoResponse(c, resp, &meta.Meta{Mode: relaymode.AnthropicMessages})
+		if err != nil || usage == nil || usage.ContextInput == nil || usage.ContextInput.Tokens >= 0 {
+			t.Fatalf("usage = %+v, error = %v for %s", usage, err, split)
+		}
 	}
 }
 
@@ -215,7 +308,8 @@ func TestNativeStreamPreservesMultilineFrames(t *testing.T) {
 	c, _ := gin.CreateTestContext(w)
 	resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}
 	usage, respErr := (&Adaptor{}).DoResponse(c, resp, &meta.Meta{Mode: relaymode.AnthropicMessages, IsStream: true, PromptTokens: 99})
-	if respErr != nil || usage == nil || usage.PromptTokens != 0 || usage.CompletionTokens != 7 || usage.Estimated || usage.ServiceTier != "standard" {
+	if respErr != nil || usage == nil || usage.PromptTokens != 0 || usage.CompletionTokens != 7 || usage.Estimated || usage.ServiceTier != "standard" ||
+		usage.ContextInput == nil || *usage.ContextInput != (model.InputContext{IndependentCache: true}) {
 		t.Fatalf("usage = %+v, error = %+v", usage, respErr)
 	}
 	if w.Body.String() != body || w.Header().Get("Content-Type") != "text/event-stream" {
@@ -292,7 +386,7 @@ func TestStreamHandlerFailures(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)
-			respErr, usage := StreamHandler(c, &http.Response{Body: io.NopCloser(tt.body)})
+			respErr, usage := StreamHandler(c, &http.Response{Body: io.NopCloser(tt.body)}, 0)
 			if respErr == nil || respErr.StatusCode != http.StatusBadGateway || respErr.Code != tt.code || usage != nil {
 				t.Fatalf("expected gateway error %q and nil usage, got %+v and %+v", tt.code, respErr, usage)
 			}

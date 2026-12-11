@@ -17,8 +17,10 @@ import (
 	"jiewai-api/model"
 )
 
-func serveManaged(address string, handler http.Handler, updates *selfupdate.Manager, readyFile string, info selfupdate.BuildInfo) int {
-	defer updates.Close()
+func serveHTTP(address string, handler http.Handler, updates *selfupdate.Manager, readyFile string, info selfupdate.BuildInfo) int {
+	if updates != nil {
+		defer updates.Close()
+	}
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		logger.SysErrorf("failed to listen: %v", err)
@@ -28,20 +30,48 @@ func serveManaged(address string, handler http.Handler, updates *selfupdate.Mana
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	requests := &upgradeDrain{
-		next: handler, updates: updates, version: info.Version,
-		verifying: readyFile != "", probe: readyFile != "",
+	return serveHTTPListener(ctx, listener, handler, updates, readyFile, info, model.RunRelayChargeRecovery)
+}
+
+func serveHTTPListener(ctx context.Context, listener net.Listener, handler http.Handler, updates *selfupdate.Manager, readyFile string, info selfupdate.BuildInfo, recoverCharges func(context.Context)) int {
+	var requests *upgradeDrain
+	var restart <-chan struct{} // nil disables restart handling in standalone mode
+	trial := updates != nil && readyFile != ""
+	if updates != nil {
+		requests = &upgradeDrain{
+			next: handler, updates: updates, version: info.Version,
+			verifying: trial, probe: trial,
+		}
+		handler = requests
+		restart = updates.RestartRequested()
 	}
-	server := &http.Server{Handler: requests}
+	server := &http.Server{Handler: handler}
 	exited := make(chan error, 1)
 	go func() { exited <- server.Serve(listener) }()
-	if readyFile != "" {
+	var isActive func() bool
+	if trial {
 		if err := selfupdate.WriteReady(readyFile, info, listener.Addr().(*net.TCPAddr).Port); err != nil {
 			_ = server.Close()
 			logger.SysErrorf("failed to signal server readiness: %v", err)
 			return 1
 		}
+		isActive = updates.IsActive
 	}
+
+	recoveryCtx, cancelRecovery := context.WithCancel(ctx)
+	recoveryDone := make(chan struct{})
+	go func() {
+		defer close(recoveryDone)
+		waitForRelayRecoveryActivation(recoveryCtx, isActive)
+		if recoveryCtx.Err() == nil {
+			recoverCharges(recoveryCtx)
+		}
+	}()
+	defer func() {
+		// Join before run closes the databases, regardless of why serving stops.
+		cancelRecovery()
+		<-recoveryDone
+	}()
 
 	for {
 		select {
@@ -51,7 +81,7 @@ func serveManaged(address string, handler http.Handler, updates *selfupdate.Mana
 				return 1
 			}
 			return 0
-		case <-updates.RestartRequested():
+		case <-restart:
 			drainContext, cancel := context.WithTimeout(ctx, 45*time.Second)
 			err := requests.wait(drainContext)
 			if err == nil {
@@ -63,17 +93,36 @@ func serveManaged(address string, handler http.Handler, updates *selfupdate.Mana
 				requests.resume()
 				continue
 			}
-			shutdownManaged(server, 5*time.Second)
+			cancelRecovery()
+			shutdownHTTPServer(server, 5*time.Second)
 			return selfupdate.RestartExitCode
 		case <-ctx.Done():
-			updates.Close()
-			shutdownManaged(server, 8*time.Second)
+			if updates != nil {
+				updates.Close()
+			}
+			shutdownHTTPServer(server, 8*time.Second)
 			return 0
 		}
 	}
 }
 
-func shutdownManaged(server *http.Server, timeout time.Duration) {
+// The readiness probe must be served before activation, and normal traffic may never arrive.
+func waitForRelayRecoveryActivation(ctx context.Context, isActive func() bool) {
+	if isActive == nil {
+		return
+	}
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for ctx.Err() == nil && !isActive() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func shutdownHTTPServer(server *http.Server, timeout time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	if err := server.Shutdown(ctx); err != nil {

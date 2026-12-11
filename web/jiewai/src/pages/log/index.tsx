@@ -14,9 +14,9 @@ import { useAuth } from '../../contexts/auth'
 import { useStatus } from '../../contexts/status'
 import { compareAmounts, formatAmount, parseAmount } from '../../lib/amount'
 import { hasIncompleteDateTime } from '../../lib/dateTime'
-import { formatNumber, formatTime } from '../../lib/format'
+import { formatNumber, formatTime, formatTokenThousands } from '../../lib/format'
 import { ADMIN_CHANNEL_PATH, ADMIN_USER_PATH, LOG_CATEGORY_LABELS } from '../../routes/consolePaths'
-import type { LogAttempt, LogBilling, LogBillingPrices, LogEntry, LogOutcome, LogProtocol, QuotaLogEvent, TestLogEvent, TestLogSource } from '../../types/api'
+import type { LogAttempt, LogBilling, LogBillingContext, LogBillingPrices, LogEntry, LogOutcome, LogProtocol, QuotaLogEvent, TestLogEvent, TestLogSource } from '../../types/api'
 import { getProvider } from '../channel/providers'
 
 const DEFAULT_PAGE_SIZE = 10
@@ -466,7 +466,16 @@ const PRICE_FIELDS = [
   ['cache_long_write_price', '长时缓存写入价格'],
 ] as const
 
-function BillingPriceDetails({ prices, t }: { prices: LogBillingPrices; t: TFunction }) {
+function contextTierLabel(context: LogBillingContext, t: TFunction) {
+  const { min_input_tokens: min, max_input_tokens: max } = context
+  const lower = formatTokenThousands(min)
+  const range = max == null
+    ? t('{{min}} k Token 或以上', { min: lower })
+    : t('{{min}} 至不足 {{max}} k Token', { min: lower, max: formatTokenThousands(max) })
+  return min === 0 ? t('基础档（{{range}}）', { range }) : range
+}
+
+function BillingPriceFields({ prices, t }: { prices: LogBillingPrices; t: TFunction }) {
   const amount = (price: number) => prices.currency ? `${price} ${prices.currency}` : String(price)
   const perMillion = (price: number) => t('{{unit}} / 百万 Tokens', { unit: amount(price) })
   const perRequest = (price: number) => t('{{unit}} / 次', { unit: amount(price) })
@@ -475,7 +484,7 @@ function BillingPriceDetails({ prices, t }: { prices: LogBillingPrices; t: TFunc
   const exact = (value: number) => String(value)
 
   return (
-    <DetailSection title={t('计费价格快照')}>
+    <>
       {PRICE_FIELDS.map(([field, label]) => <NumberDetailField key={field} label={t(label)} value={prices[field]} format={perMillion} />)}
       <NumberDetailField label={t('按次价格')} value={prices.request_price} format={perRequest} />
       <NumberDetailField label={t('单价')} value={prices.unit_price} format={perUnit} />
@@ -483,7 +492,7 @@ function BillingPriceDetails({ prices, t }: { prices: LogBillingPrices; t: TFunc
       <NumberDetailField label={t('补全倍率')} value={prices.completion_ratio} format={exact} />
       <NumberDetailField label={t('分组倍率')} value={prices.group_ratio} format={exact} />
       {prices.version && <DetailField label={t('价格版本')} wide><code>{prices.version}</code></DetailField>}
-    </DetailSection>
+    </>
   )
 }
 
@@ -507,6 +516,7 @@ function CallBillingDetails({ log, unit, t }: { log: LogEntry; unit?: string; t:
     )
   }
 
+  const { context, prices } = billing
   const tier = (value: string) => value === 'standard' ? t('标准') : value === 'fast' ? t('Fast') : value
   return (
     <>
@@ -522,7 +532,19 @@ function CallBillingDetails({ log, unit, t }: { log: LogEntry; unit?: string; t:
         {billing.billed_tier && <DetailField label={t('结算层级')}>{tier(billing.billed_tier)}</DetailField>}
         {billing.note && <DetailField label={t('计费说明')} wide><p className='whitespace-pre-wrap'>{t(billing.note)}</p></DetailField>}
       </DetailSection>
-      {billing.prices && <BillingPriceDetails prices={billing.prices} t={t} />}
+      {(context || prices) && (
+        <DetailSection title={t('计费价格快照')}>
+          {context && (
+            <>
+              <DetailField label={t('选档输入总量')}>
+                {formatTokenThousands(context.input_tokens)} k Token · {t(USAGE_SOURCES[context.source] ?? '未知')}
+              </DetailField>
+              <DetailField label={t('上下文计价档位')}>{contextTierLabel(context, t)}</DetailField>
+            </>
+          )}
+          {prices && <BillingPriceFields prices={prices} t={t} />}
+        </DetailSection>
+      )}
     </>
   )
 }

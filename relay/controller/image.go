@@ -41,7 +41,7 @@ func getImageRequest(c *gin.Context) (*relaymodel.ImageRequest, error) {
 	return imageRequest, nil
 }
 
-func validateImageRequest(request *relaymodel.ImageRequest) *relaymodel.ErrorWithStatusCode {
+func validateImageRequest(request *relaymodel.ImageRequest, channelType int) *relaymodel.ErrorWithStatusCode {
 	if request.Prompt == "" {
 		return openai.ErrorWrapper(errors.New("prompt is required"), "prompt_missing", http.StatusBadRequest)
 	}
@@ -50,6 +50,9 @@ func validateImageRequest(request *relaymodel.ImageRequest) *relaymodel.ErrorWit
 	}
 	if max, ok := billingratio.ImagePromptLengthLimitations[request.Model]; ok && len(request.Prompt) > max {
 		return openai.ErrorWrapper(errors.New("prompt is too long"), "prompt_too_long", http.StatusBadRequest)
+	}
+	if channelType == channeltype.Zhipu && request.N > 1 {
+		return openai.ErrorWrapper(errors.New("Zhipu image generation supports only n=1"), "n_not_within_range", http.StatusBadRequest)
 	}
 	amounts, limited := billingratio.ImageGenerationAmounts[request.Model]
 	if request.N < 1 || (limited && (request.N < amounts[0] || request.N > amounts[1])) {
@@ -71,7 +74,7 @@ func RelayImageHelper(c *gin.Context, _ int) (relayErr *relaymodel.ErrorWithStat
 	mappedModel, isModelMapped := model.ResolveMappedModelName(imageRequest.Model, meta.ModelMapping)
 	imageRequest.Model, meta.ActualModelName = mappedModel, mappedModel
 	model.NoteRelayModel(ctx, mappedModel, false)
-	if relayErr := validateImageRequest(imageRequest); relayErr != nil {
+	if relayErr := validateImageRequest(imageRequest, meta.ChannelType); relayErr != nil {
 		return relayErr
 	}
 
@@ -84,7 +87,7 @@ func RelayImageHelper(c *gin.Context, _ int) (relayErr *relaymodel.ErrorWithStat
 	if relayErr != nil {
 		return relayErr
 	}
-	defer refundUnsettledCharge(ctx, charge.Reservation, &relayErr)
+	defer finishRelayCharge(c, c.Request, charge.Reservation, &relayErr)
 
 	imageRequest.Model, _ = model.ResolveMappedModelName(mappedModel, billingratio.ImageOriginModelName)
 	c.Set("response_format", imageRequest.ResponseFormat)
@@ -122,6 +125,9 @@ func RelayImageHelper(c *gin.Context, _ int) (relayErr *relaymodel.ErrorWithStat
 		requestBody = bytes.NewReader(body)
 	}
 
+	if relayErr := dispatchCharge(c, meta, charge.Reservation); relayErr != nil {
+		return relayErr
+	}
 	resp, err := adaptor.DoRequest(c, meta, requestBody)
 	if err != nil {
 		logger.Errorf(ctx, "DoRequest failed: %s", err.Error())

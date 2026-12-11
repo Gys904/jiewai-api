@@ -157,7 +157,7 @@ func Relay(c *gin.Context) {
 }
 
 func shouldRetry(c *gin.Context, err *model.ErrorWithStatusCode) bool {
-	if err.RefundFailed || c.Writer.Written() || c.Request.Context().Err() != nil {
+	if hasUnconfirmedRelayCharge(err) || c.Writer.Written() || c.Request.Context().Err() != nil {
 		return false
 	}
 	if _, ok := c.Get(ctxkey.SpecificChannelId); ok {
@@ -179,9 +179,14 @@ func shouldRetry(c *gin.Context, err *model.ErrorWithStatusCode) bool {
 	return true
 }
 
+func hasUnconfirmedRelayCharge(err *model.ErrorWithStatusCode) bool {
+	code, _ := err.Code.(string)
+	return err.RefundFailed || code == "reserve_charge_failed" || code == "mark_dispatch_failed" || code == "relay_charge_lease_lost"
+}
+
 func processChannelRelayError(ctx context.Context, userId int, channelId int, channelName string, err model.ErrorWithStatusCode) {
-	// A local refund or model price failure is unrelated to upstream health.
-	if code, _ := err.Code.(string); err.RefundFailed || code == "model_price_not_configured" || code == "invalid_model_price" {
+	// Local funds or price failures are unrelated to upstream health.
+	if code, _ := err.Code.(string); hasUnconfirmedRelayCharge(&err) || code == "model_price_not_configured" || code == "invalid_model_price" {
 		return
 	}
 	logger.Errorf(ctx, "relay error (channel id %d, user id: %d): %s", channelId, userId, err.Message)

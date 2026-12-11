@@ -219,7 +219,7 @@ export function ModelManagementPage() {
     if (!canManagePrices) return
     const controller = new AbortController()
     const { signal } = controller
-    getModelPrices(signal, true).then((rows) => {
+    getModelPrices(signal).then((rows) => {
       if (signal.aborted) return
       setPriceResult({ revision, data: new Map(rows.map((row) => [`${row.channel_type}:${row.model_name}`, row])) })
     }).catch((cause: unknown) => {

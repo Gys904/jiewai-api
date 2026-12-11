@@ -365,10 +365,12 @@ func runRelayAmountFailure(t *testing.T, stream bool, upstream moneyTestTranspor
 		return savedUser, savedToken
 	}
 	var attempts []string
+	var attemptContexts []context.Context
 	var reserved money.Amount
 	client.HTTPClient = &http.Client{Transport: moneyTestTransport(func(req *http.Request) (*http.Response, error) {
 		defer req.Body.Close()
 		attempts = append(attempts, req.URL.Host)
+		attemptContexts = append(attemptContexts, req.Context())
 		savedUser, savedToken := loadLedger()
 		debit := user.Balance - savedUser.Balance
 		if len(attempts) == 1 {
@@ -379,6 +381,11 @@ func runRelayAmountFailure(t *testing.T, stream bool, upstream moneyTestTranspor
 			t.Errorf("attempt %d should hold %s from the wallet and token without recording spend: user %+v, token %+v",
 				len(attempts), reserved, savedUser, savedToken)
 		}
+		channelID := primary.Id
+		if req.URL.Host == moneyTestFallbackHost {
+			channelID = fallback.Id
+		}
+		assertRelayDispatch(t, db, req, channelID, modelName, reserved)
 		return upstream(req)
 	})}
 
@@ -392,10 +399,19 @@ func runRelayAmountFailure(t *testing.T, stream bool, upstream moneyTestTranspor
 	c.Set(ctxkey.TokenName, token.Name)
 	c.Set(ctxkey.Group, user.Group)
 	middleware.SetupContextForSelectedChannel(c, &primary, modelName)
+	original := c.Request
 	Relay(c)
 
 	if strings.Join(attempts, ",") != strings.Join(wantHosts, ",") {
 		t.Errorf("upstream attempts = %v, want %v", attempts, wantHosts)
+	}
+	if c.Request != original || original.Context().Err() != nil {
+		t.Error("relay did not restore the uncanceled original request")
+	}
+	for i, ctx := range attemptContexts {
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Errorf("attempt %d context survived its handler: %v", i+1, ctx.Err())
+		}
 	}
 	savedUser, savedToken := loadLedger()
 	if savedUser.Balance != user.Balance || savedUser.SpentAmount != user.SpentAmount || savedUser.RequestCount != user.RequestCount {
@@ -414,6 +430,18 @@ func runRelayAmountFailure(t *testing.T, stream bool, upstream moneyTestTranspor
 		t.Errorf("failed relay recorded consumption: %+v", logs)
 	}
 	return recorder
+}
+
+func assertRelayDispatch(t *testing.T, db *gorm.DB, req *http.Request, channelID int, modelName string, held money.Amount) {
+	t.Helper()
+	if ctx := req.Context(); ctx.Done() == nil || ctx.Err() != nil {
+		t.Errorf("outbound request has no live, cancellable context: %v", ctx.Err())
+	}
+	var charge model.RelayCharge
+	if err := db.Take(&charge, "status = ?", "held").Error; err != nil || !charge.Dispatched ||
+		charge.ChannelID != channelID || charge.ModelName != modelName || charge.HeldAmount != held {
+		t.Errorf("dispatch did not have the committed hold for %s on channel %d: %+v (error: %v)", modelName, channelID, charge, err)
+	}
 }
 
 func TestResponsesRoutingAndSettlement(t *testing.T) {
@@ -764,9 +792,12 @@ func TestTextCacheAndRequestPricing(t *testing.T) {
 
 	const chat = "/v1/chat/completions"
 	const responses = "/v1/responses"
+	const embeddings = "/v1/embeddings"
+	const moderations = "/v1/moderations"
 	router := gin.New()
-	router.POST(chat, middleware.TokenAuth(), middleware.Distribute(), Relay)
-	router.POST(responses, middleware.TokenAuth(), middleware.Distribute(), Relay)
+	for _, path := range []string{chat, responses, embeddings, moderations} {
+		router.POST(path, middleware.TokenAuth(), middleware.Distribute(), Relay)
+	}
 	const chatChoice = `"choices":[{"index":0,"message":{"role":"assistant","content":"answer"},"finish_reason":"stop"}]`
 	const chatUsage = `"usage":{"prompt_tokens":17,"completion_tokens":7,"total_tokens":24,"prompt_tokens_details":{"cached_tokens":5}}`
 	const response = `{"object":"response","status":"completed","output":[],"usage":{"input_tokens":17,"output_tokens":7,"input_tokens_details":{"cached_tokens":5}}}`
@@ -797,15 +828,20 @@ func TestTextCacheAndRequestPricing(t *testing.T) {
 	// These prices use group ratio 2: each unit of the per-million rate costs 200 atoms per token.
 	const flatCharge = 12_000     // 0.00006 * 2
 	const fastFlatCharge = 22_000 // 0.00011 * 2
+	const outputOnly = `,"input_price":0,"output_price":8`
+	const cappedClaude = `{"type":"message","id":"msg_fixture","content":[{"type":"text","text":"answer"}],"stop_reason":"end_turn","usage":{"input_tokens":17,"output_tokens":10}}`
+	const cappedGemini = `{"candidates":[{"content":{"parts":[{"text":"answer"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":10,"totalTokenCount":30}}`
 	tests := []struct {
 		name, path, body, prices, note     string
 		changePrice, requestTier, wireTier string
-		channelType                        int
+		capFields, wantUsageSource         string
+		channelType, wireCap               int
 		stream, allowFast, fail            bool
 		want, hold                         money.Amount
 	}{
 		{name: "OpenAI cache free and in-flight price update", path: chat, body: "{" + chatChoice + "," + chatUsage + "}", channelType: channeltype.OpenAI, changePrice: tokens + `,"cache":{"read_price":99}`, want: 16_000, note: "普通输入 12，缓存读取 5"},
 		{name: "Chat SSE with terminal usage", path: chat, body: chatFinal + "data: {\"choices\":[]," + chatUsage + "}\n\n" + done, channelType: channeltype.OpenAI, stream: true, prices: tokens + `,"cache":{"read_price":0}`, want: 16_000},
+		{name: "split usage without total retains cache discount", path: chat, body: "{" + chatChoice + "," + strings.Replace(chatUsage, `,"total_tokens":24`, "", 1) + "}", channelType: channeltype.OpenAI, want: 16_000, note: "普通输入 12，缓存读取 5", wantUsageSource: "upstream"},
 		{name: "Responses JSON", path: responses, body: response, channelType: channeltype.OpenAI, want: 16_000},
 		{name: "Responses SSE", path: responses, body: responsesSSE, channelType: channeltype.OpenAI, stream: true, want: 16_000},
 		{name: "invalid detail uses aggregate", path: chat, body: "{" + chatChoice + "," + strings.Replace(chatUsage, `"cached_tokens":5`, `"cached_tokens":"invalid"`, 1) + "}", channelType: channeltype.OpenAI, want: 18_000, note: "缓存明细无效"},
@@ -881,6 +917,15 @@ func TestTextCacheAndRequestPricing(t *testing.T) {
 			prices: `,"request_price":0.00006,"fast":{"request_price":0}`, requestTier: "fast", wireTier: "priority", allowFast: true,
 			hold: flatCharge, note: "按次单价 0",
 		},
+		{name: "Claude forwards modern cap and reserves it", path: chat, body: cappedClaude, channelType: channeltype.Anthropic, prices: outputOnly, capFields: `,"max_completion_tokens":48`, wireCap: 48, hold: 76_800, want: 16_000},
+		{name: "Claude uses smaller modern cap", path: chat, body: cappedClaude, channelType: channeltype.Anthropic, capFields: `,"max_tokens":80,"max_completion_tokens":32`, wireCap: 32, hold: 51_200, want: 16_000},
+		{name: "Gemini uses smaller legacy cap", path: chat, body: cappedGemini, channelType: channeltype.Gemini, prices: outputOnly, capFields: `,"max_tokens":40,"max_completion_tokens":70`, wireCap: 40, hold: 64_000, want: 16_000},
+		{name: "Claude without a cap keeps default and hold buffer", path: chat, body: cappedClaude, channelType: channeltype.Anthropic, wireCap: 4096, hold: 800_000, want: 16_000},
+		{name: "converted fixed-price request still forwards cap", path: chat, body: cappedClaude, channelType: channeltype.Anthropic, prices: `,"request_price":0.00006`, capFields: `,"max_completion_tokens":24`, wireCap: 24, hold: flatCharge, want: flatCharge},
+		{name: "batch embedding fallback counts each input", path: embeddings, body: `{"embeddings":[{"values":[0.1]},{"values":[0.2]}]}`, channelType: channeltype.Gemini, prices: tokens, hold: 200_800, want: 800, wantUsageSource: "estimated"},
+		{name: "embedding upstream usage replaces the estimate", path: embeddings, body: `{"embeddings":[{"values":[0.1]},{"values":[0.2]}],"usageMetadata":{"promptTokenCount":6}}`, channelType: channeltype.Gemini, hold: 200_800, want: 2_400, wantUsageSource: "upstream"},
+		{name: "embedding upstream zero returns the hold", path: embeddings, body: `{"embeddings":[{"values":[0.1]},{"values":[0.2]}],"usageMetadata":{"promptTokenCount":0}}`, channelType: channeltype.Gemini, hold: 200_800, want: 0, wantUsageSource: "upstream"},
+		{name: "batch moderation fallback counts each input", path: moderations, body: `{"results":[{"flagged":false},{"flagged":false}]}`, channelType: channeltype.OpenAI, prices: tokens, hold: 200_800, want: 800, wantUsageSource: "estimated"},
 	}
 	var total money.Amount
 	var requests int
@@ -900,20 +945,35 @@ func TestTextCacheAndRequestPricing(t *testing.T) {
 				if req.URL.Host != "pricing.relay.test" {
 					t.Errorf("unexpected upstream %s", req.URL)
 				}
-				if tc.requestTier != "" {
+				if tc.requestTier != "" || tc.wireCap > 0 {
 					var sent struct {
 						ServiceTier string `json:"service_tier"`
 						Speed       string `json:"speed"`
+						MaxTokens   int    `json:"max_tokens"`
+						Generation  struct {
+							MaxOutputTokens int `json:"maxOutputTokens"`
+						} `json:"generation_config"`
 					}
 					if err := json.NewDecoder(req.Body).Decode(&sent); err != nil {
 						t.Fatal(err)
 					}
-					wantTier, wantSpeed := tc.wireTier, ""
-					if tc.channelType == channeltype.Anthropic {
-						wantTier, wantSpeed = "", tc.wireTier
+					if tc.requestTier != "" {
+						wantTier, wantSpeed := tc.wireTier, ""
+						if tc.channelType == channeltype.Anthropic {
+							wantTier, wantSpeed = "", tc.wireTier
+						}
+						if sent.ServiceTier != wantTier || sent.Speed != wantSpeed {
+							t.Errorf("sent tier = %q and speed = %q, want %q and %q", sent.ServiceTier, sent.Speed, wantTier, wantSpeed)
+						}
 					}
-					if sent.ServiceTier != wantTier || sent.Speed != wantSpeed {
-						t.Errorf("sent tier = %q and speed = %q, want %q and %q", sent.ServiceTier, sent.Speed, wantTier, wantSpeed)
+					if tc.wireCap > 0 {
+						got := sent.MaxTokens
+						if tc.channelType == channeltype.Gemini {
+							got = sent.Generation.MaxOutputTokens
+						}
+						if got != tc.wireCap {
+							t.Errorf("upstream output cap = %d, want %d", got, tc.wireCap)
+						}
 					}
 				}
 				if tc.hold > 0 {
@@ -932,12 +992,16 @@ func TestTextCacheAndRequestPricing(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {contentType}}, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
 			})}
 			input := `"messages":[{"role":"user","content":"hello"}]`
-			if tc.path == responses {
+			switch tc.path {
+			case responses:
 				input = `"input":"hello"`
+			case embeddings, moderations:
+				input = `"input":["alpha","bravo"]`
 			}
 			if tc.requestTier != "" {
 				input += fmt.Sprintf(`,"service_tier":%q`, tc.requestTier)
 			}
+			input += tc.capFields
 			body := fmt.Sprintf(`{"model":%q,"stream":%t,%s}`, models[tc.channelType], tc.stream, input)
 			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(body))
 			req.Header.Set("Authorization", "Bearer sk-"+token.Key)
@@ -974,6 +1038,113 @@ func TestTextCacheAndRequestPricing(t *testing.T) {
 			if !tc.fail && (logs[requests-1].Amount != tc.want || !strings.Contains(logs[requests-1].Content, tc.note)) {
 				t.Fatalf("expected amount %s and %q in billing log, got %+v", tc.want, tc.note, logs[requests-1])
 			}
+			if tc.wantUsageSource != "" {
+				bill := logs[requests-1].Billing
+				if bill == nil || bill.UsageSource != tc.wantUsageSource {
+					t.Errorf("billing usage source = %+v, want %q", bill, tc.wantUsageSource)
+				}
+			}
+		})
+	}
+}
+
+func TestTextContextTierCrossesThresholdAndRecoversSavedPrice(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		input, minimum int64
+		amount         money.Amount
+		recover        bool
+	}{
+		{"below the threshold returns unused hold", 19, 0, 3_100, false},
+		{"at the threshold keeps the in-flight price through recovery", 20, 20, 8_200, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, logDB := setupRelayPricingTestDBs(t)
+			if err := model.UpdateOption("GroupRatio", `{"context-pricing":1}`); err != nil {
+				t.Fatal(err)
+			}
+			// With this prompt's estimate (8), the buffer (11) reaches only 19.
+			config.ReservationTokenBuffer = 11
+			const held money.Amount = 4_600
+			const modelName = "context-fixture"
+			const base = "https://context.relay.test"
+			user := model.User{Username: "context-customer", Group: "context-pricing", Balance: 100_000}
+			if err := db.Create(&user).Error; err != nil {
+				t.Fatal(err)
+			}
+			token := model.Token{UserId: user.Id, Key: "localcontextpricingfixture", RemainingAmount: 80_000}
+			if err := token.Insert(); err != nil {
+				t.Fatal(err)
+			}
+			url := base
+			channel := model.Channel{Type: channeltype.OpenAI, Name: modelName, Group: user.Group, Models: modelName, BaseURL: &url, Key: "localmock"}
+			if err := channel.Insert(); err != nil {
+				t.Fatal(err)
+			}
+			const basePrice = `{"model_name":"context-fixture","channel_type":%d,"expected_version":%q,"input_price":2,"output_price":4,"cache":{"read_price":1},"context_tiers":[%s]}`
+			original := putMoneyTestPrice(t, fmt.Sprintf(basePrice, channel.Type, "", `{"min_input_tokens":20,"input_price":5,"output_price":6,"cache":{"read_price":3}}`), http.StatusOK)
+			calls := 0
+			client.HTTPClient = &http.Client{Transport: moneyTestTransport(func(req *http.Request) (*http.Response, error) {
+				defer req.Body.Close()
+				calls++
+				assertRelayDispatch(t, db, req, channel.Id, modelName, held)
+				if tc.recover {
+					putMoneyTestPrice(t, fmt.Sprintf(basePrice, channel.Type, original.Version, `{"min_input_tokens":20,"input_price":99}`), http.StatusOK)
+					if err := db.Exec(`CREATE TRIGGER block_context_settlement BEFORE UPDATE OF spent_amount ON channels
+						BEGIN SELECT RAISE(ABORT, 'fixture settlement error'); END`).Error; err != nil {
+						t.Fatal(err)
+					}
+				}
+				body := fmt.Sprintf(`{"choices":[{"index":0,"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":%d,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":15}}}`, tc.input)
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			engine := gin.New()
+			engine.Use(moneyTestRequestIDs("context-tier"))
+			engine.POST("/v1/chat/completions", middleware.RelayLog(), middleware.TokenAuth(), middleware.Distribute(), Relay)
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"context-fixture","max_tokens":2,"messages":[{"role":"user","content":"hello"}]}`))
+			req.Header.Set("Authorization", "Bearer sk-"+token.Key)
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("relay returned HTTP %d: %s", w.Code, w.Body)
+			}
+			waitForMoneyTestSettlements(t)
+			if tc.recover {
+				var saved model.RelayCharge
+				if err := db.Take(&saved, "status = ?", "settlement_pending").Error; err != nil || saved.ActualAmount != tc.amount {
+					t.Fatalf("saved amount = %s (%v), want %s", saved.ActualAmount, err, tc.amount)
+				}
+				if err := db.Exec("DROP TRIGGER block_context_settlement").Error; err != nil {
+					t.Fatal(err)
+				}
+				for i := 0; i < 2; i++ {
+					if err := model.RecoverRelayCharges(context.Background()); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if calls != 1 {
+				t.Fatalf("upstream called %d times, want one", calls)
+			}
+			updatedUser, err := model.GetUserById(user.Id, true)
+			if err != nil || updatedUser.Balance != user.Balance-tc.amount || updatedUser.SpentAmount != tc.amount || updatedUser.RequestCount != 1 {
+				t.Fatalf("wallet was not settled once: %+v (%v)", updatedUser, err)
+			}
+			updatedToken, err := model.GetTokenById(token.Id)
+			if err != nil || updatedToken.RemainingAmount != token.RemainingAmount-tc.amount || updatedToken.SpentAmount != tc.amount {
+				t.Fatalf("key was not settled once: %+v (%v)", updatedToken, err)
+			}
+			var logs []model.Log
+			if err := logDB.Where("type = ?", model.LogTypeConsume).Find(&logs).Error; err != nil || len(logs) != 1 {
+				t.Fatalf("expected one consumption entry: %+v (%v)", logs, err)
+			}
+			billing := logs[0].Billing
+			if billing == nil || billing.Context == nil || billing.Prices == nil || billing.Context.InputTokens != tc.input ||
+				billing.Context.MinInputTokens != tc.minimum || billing.Context.Source != "upstream" || billing.Prices.Version != original.Version ||
+				billing.ReservedAmount != held || billing.SettledAmount != tc.amount {
+				t.Fatalf("wrong billing snapshot: %+v", billing)
+			}
 		})
 	}
 }
@@ -1009,6 +1180,7 @@ func TestMediaRelayRequiresExplicitModePrice(t *testing.T) {
 	for _, tc := range []struct {
 		name, path, modelName, upstreamModel string
 		request, reply, contentType          string
+		rejectedRequest                      string
 		mode, unit, rateField                string
 		channelType                          int
 		amount                               money.Amount
@@ -1017,10 +1189,22 @@ func TestMediaRelayRequiresExplicitModePrice(t *testing.T) {
 		checkUpstream                        func(*testing.T, *http.Request)
 	}{
 		{
-			name: "image count", path: "/v1/images/generations", modelName: "dall-e-2", upstreamModel: "dall-e-2",
+			name: "forwarded image count", path: "/v1/images/generations", modelName: "dall-e-2", upstreamModel: "dall-e-2",
 			request: `{"model":"dall-e-2","prompt":"test image","size":"1024x1024","n":2}`,
-			reply:   `{"created":1,"data":[{"b64_json":"YQ=="},{"b64_json":"Yg=="}]}`, contentType: "application/json",
+			reply:   `{"created":1,"data":[{"b64_json":"YQ=="}]}`, contentType: "application/json",
 			rateField: "image_price", unitPrice: 0.000007, mode: "images", unit: "image", quantity: 2, amount: 2_800,
+			checkUpstream: func(t *testing.T, req *http.Request) {
+				var sent struct{ N int }
+				if err := json.NewDecoder(req.Body).Decode(&sent); err != nil || sent.N != 2 {
+					t.Errorf("upstream image count = %d, error = %v", sent.N, err)
+				}
+			},
+		},
+		{
+			name: "Zhipu accepts one and rejects unsupported batches", path: "/v1/images/generations", modelName: "cogview-alias", upstreamModel: "cogview-3-plus",
+			request: `{"model":"cogview-alias","prompt":"test image"}`, rejectedRequest: `{"model":"cogview-alias","prompt":"test image","n":2}`,
+			reply: `{"created":1,"data":[{"b64_json":"YQ=="}]}`, contentType: "application/json", channelType: channeltype.Zhipu,
+			rateField: "image_price", unitPrice: 0.000007, mode: "images", unit: "image", quantity: 1, amount: 1_400,
 		},
 		{
 			name: "speech Unicode code points", path: "/v1/audio/speech", modelName: "speech-alias", upstreamModel: "tts-1",
@@ -1106,9 +1290,9 @@ func TestMediaRelayRequiresExplicitModePrice(t *testing.T) {
 			engine := gin.New()
 			engine.Use(moneyTestRequestIDs("media"))
 			engine.POST(tc.path, middleware.RelayLog(), middleware.TokenAuth(), middleware.Distribute(), Relay)
-			request := func() *httptest.ResponseRecorder {
+			request := func(body string) *httptest.ResponseRecorder {
 				t.Helper()
-				body, contentType := tc.request, "application/json"
+				contentType := "application/json"
 				if tc.path == transcription || tc.path == audioTranslation {
 					body, contentType = moneyTestAudioBody(t, tc.modelName, audio)
 				}
@@ -1129,9 +1313,13 @@ func TestMediaRelayRequiresExplicitModePrice(t *testing.T) {
 					return nil, errors.New("unexpected upstream request")
 				}
 				assertBalances(tc.amount, 0, 0)
+				assertRelayDispatch(t, db, req, channel.Id, tc.upstreamModel, tc.amount)
 				wantPath := tc.path
-				if provider == channeltype.DeepL {
+				switch provider {
+				case channeltype.DeepL:
 					wantPath = "/v2/translate"
+				case channeltype.Zhipu:
+					wantPath = "/api/paas/v4/images/generations"
 				}
 				if req.Method != http.MethodPost || req.URL.String() != base+wantPath {
 					t.Errorf("upstream request = %s %s, want POST %s%s", req.Method, req.URL, base, wantPath)
@@ -1146,7 +1334,7 @@ func TestMediaRelayRequiresExplicitModePrice(t *testing.T) {
 				}, nil
 			})}
 
-			w := request()
+			w := request(tc.request)
 			if w.Code != http.StatusServiceUnavailable || calls != 0 {
 				t.Fatalf("unpriced request returned HTTP %d with %d upstream attempts: %s", w.Code, calls, w.Body)
 			}
@@ -1155,11 +1343,23 @@ func TestMediaRelayRequiresExplicitModePrice(t *testing.T) {
 			assertBalances(0, 0, 0)
 
 			row := putMoneyTestPrice(t, priceBody+fmt.Sprintf(`%q:%g}`, tc.rateField, tc.unitPrice), http.StatusOK)
+			if tc.rejectedRequest != "" {
+				w := request(tc.rejectedRequest)
+				if w.Code != http.StatusBadRequest || calls != 0 {
+					t.Fatalf("unsupported batch returned HTTP %d with %d upstream attempts: %s", w.Code, calls, w.Body)
+				}
+				assertRelayTestError(t, w.Body.String(), "n_not_within_range")
+				var holds int64
+				if err := db.Model(&model.RelayCharge{}).Count(&holds).Error; err != nil || holds != 0 {
+					t.Fatalf("unsupported batch left %d reservations, error: %v", holds, err)
+				}
+				assertBalances(0, 0, 0)
+			}
 			replyStatus, replyBody, replyContentType = http.StatusBadRequest, `{"error":{"message":"fixture failure"}}`, "application/json"
 			if tc.rateField == "image_price" {
 				replyStatus, replyBody = http.StatusOK, `{"data":[]}`
 			}
-			w = request()
+			w = request(tc.request)
 			if w.Code < http.StatusBadRequest || calls != 1 {
 				t.Fatalf("failed upstream returned HTTP %d with %d attempts: %s", w.Code, calls, w.Body)
 			}
@@ -1172,7 +1372,7 @@ func TestMediaRelayRequiresExplicitModePrice(t *testing.T) {
 			assertBalances(0, 0, 0)
 
 			replyStatus, replyBody, replyContentType = http.StatusOK, tc.reply, tc.contentType
-			w = request()
+			w = request(tc.request)
 			if w.Code != http.StatusOK || calls != 2 {
 				t.Fatalf("priced request returned HTTP %d with %d attempts: %s", w.Code, calls, w.Body)
 			}
@@ -1335,7 +1535,7 @@ func initMoneyTestOptions(t *testing.T, db *gorm.DB) {
 
 func setupMoneyTestDBs(t *testing.T) (db, logDB *gorm.DB) {
 	t.Helper()
-	open := func(table any) *gorm.DB {
+	open := func(tables ...any) *gorm.DB {
 		t.Helper()
 		database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 		if err != nil && strings.Contains(err.Error(), "go-sqlite3 requires cgo") {
@@ -1354,12 +1554,12 @@ func setupMoneyTestDBs(t *testing.T) (db, logDB *gorm.DB) {
 			}
 		})
 		conn.SetMaxOpenConns(1)
-		if err := database.AutoMigrate(table); err != nil {
+		if err := database.AutoMigrate(tables...); err != nil {
 			t.Fatal(err)
 		}
 		return database
 	}
-	db = open(&model.User{})
+	db = open(&model.User{}, &model.RelayCharge{})
 	logDB = open(&model.Log{})
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	model.DB, model.LOG_DB = db, logDB

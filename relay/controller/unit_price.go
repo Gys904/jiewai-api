@@ -76,7 +76,5 @@ func (charge *unitCharge) settle(ctx context.Context, meta *meta.Meta) {
 		Amount: charge.Amount(), Content: charge.content, IsStream: meta.IsStream,
 		ElapsedTime: helper.CalcElapsedTime(meta.StartTime), Billing: charge.snapshot,
 	}
-	charge.ScheduleSettlement(ctx, func(ctx context.Context, reservation *billing.Reservation) {
-		settleCharge(ctx, reservation, &log)
-	})
+	settleCharge(ctx, charge.Reservation, &log)
 }

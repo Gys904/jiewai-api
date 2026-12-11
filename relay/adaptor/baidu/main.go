@@ -23,11 +23,6 @@ import (
 
 // https://cloud.baidu.com/doc/WENXINWORKSHOP/s/flfmc9do2
 
-type TokenResponse struct {
-	ExpiresIn   int    `json:"expires_in"`
-	AccessToken string `json:"access_token"`
-}
-
 type Message struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`

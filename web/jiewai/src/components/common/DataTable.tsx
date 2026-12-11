@@ -45,7 +45,7 @@ export function DataTablePagination({ label, page, maxPage, lastPage, pageSize, 
   isDisabled: boolean
   isNextDisabled?: boolean
   onPageChange: (page: number) => void
-  onPageSizeChange?: (pageSize: number) => void
+  onPageSizeChange: (pageSize: number) => void
 }) {
   const { t } = useTranslation()
   const pageSizeLabel = t('每页行数')
@@ -86,33 +86,31 @@ export function DataTablePagination({ label, page, maxPage, lastPage, pageSize, 
       </Pagination>
       <div className='ms-auto flex min-w-0 flex-wrap items-center justify-end gap-x-3 gap-y-1'>
         {summary !== undefined && <span aria-live='polite' className='text-muted'>{summary}</span>}
-        {onPageSizeChange ? (
-          <Select
-            aria-label={pageSizeLabel} value={pageSize} isDisabled={isDisabled}
-            onChange={(value) => {
-              const size = PAGE_SIZES.find((option) => option === value)
-              if (size !== undefined && size !== pageSize) onPageSizeChange(size)
-            }}
+        <Select
+          aria-label={pageSizeLabel} value={pageSize} isDisabled={isDisabled}
+          onChange={(value) => {
+            const size = PAGE_SIZES.find((option) => option === value)
+            if (size !== undefined && size !== pageSize) onPageSizeChange(size)
+          }}
+        >
+          <Select.Trigger
+            type='button'
+            className='min-h-8 items-center gap-2 whitespace-nowrap border-transparent bg-transparent py-1 ps-2 text-xs shadow-none hover:bg-default/60'
           >
-            <Select.Trigger
-              type='button'
-              className='min-h-8 items-center gap-2 whitespace-nowrap border-transparent bg-transparent py-1 ps-2 text-xs shadow-none hover:bg-default/60'
-            >
-              <span aria-hidden='true' className='text-muted'>{pageSizeLabel}</span>
-              <Select.Value className='flex-none text-xs font-medium tabular-nums' />
-              <Select.Indicator />
-            </Select.Trigger>
-            <Select.Popover placement='top end'>
-              <ListBox>
-                {PAGE_SIZES.map((size) => (
-                  <ListBox.Item key={size} id={size} textValue={String(size)}>
-                    {size}<ListBox.ItemIndicator />
-                  </ListBox.Item>
-                ))}
-              </ListBox>
-            </Select.Popover>
-          </Select>
-        ) : summary === undefined && <span className='text-muted'>{t('每页 {{value}} 行', { value: pageSize })}</span>}
+            <span aria-hidden='true' className='text-muted'>{pageSizeLabel}</span>
+            <Select.Value className='flex-none text-xs font-medium tabular-nums' />
+            <Select.Indicator />
+          </Select.Trigger>
+          <Select.Popover placement='top end'>
+            <ListBox>
+              {PAGE_SIZES.map((size) => (
+                <ListBox.Item key={size} id={size} textValue={String(size)}>
+                  {size}<ListBox.ItemIndicator />
+                </ListBox.Item>
+              ))}
+            </ListBox>
+          </Select.Popover>
+        </Select>
       </div>
     </Table.Footer>
   )

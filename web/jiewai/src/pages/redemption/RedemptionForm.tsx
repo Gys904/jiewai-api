@@ -127,7 +127,7 @@ function RedemptionEditor({ id, onClose }: { id?: string; onClose: () => void })
           <Modal.CloseTrigger aria-label={t('关闭兑换码窗口')} isDisabled={pending} />
           <Modal.Header className='shrink-0'><Modal.Heading>{title}</Modal.Heading></Modal.Header>
           <Modal.Body className='flex flex-col gap-4'>
-            {loadError && <AdminNotice status='danger'>{loadError}</AdminNotice>}
+            {loadError && <AdminNotice>{loadError}</AdminNotice>}
             {!loadError && !batch && form}
             {batch && <RedemptionCodes codes={batch.codes} batchName={name} />}
           </Modal.Body>

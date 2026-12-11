@@ -114,11 +114,14 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, meta *meta.Met
 		if err != nil {
 			return nil, err
 		}
+		promptEstimate := meta.PromptTokens
 		if usage == nil || (usage.TotalTokens == 0 && usage.PromptTokens == 0 && usage.CompletionTokens == 0) {
 			estimated := ResponseText2Usage(responseText, meta.ActualModelName, meta.PromptTokens)
 			if usage != nil {
 				estimated.RequestIncomplete = usage.RequestIncomplete
 				estimated.ServiceTier = usage.ServiceTier
+				estimated.ContextInput = usage.ContextInput
+				estimated.ContextUsage = usage.ContextUsage
 			}
 			usage = estimated
 		} else if usage.TotalTokens == 0 {
@@ -128,9 +131,13 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, meta *meta.Met
 			if usage.PromptTokens > usage.TotalTokens {
 				usage.PromptTokens = usage.TotalTokens
 			}
+			promptEstimate = usage.PromptTokens
 			usage.CompletionTokens = usage.TotalTokens - usage.PromptTokens
 			usage.PromptTokensDetails = nil
 			usage.Estimated = true
+		}
+		if meta.Mode == relaymode.ChatCompletions && usage.ContextInput == nil {
+			usage.ContextInput = &model.InputContext{Tokens: int64(promptEstimate), Estimated: true, MissingPrompt: true}
 		}
 	} else {
 		switch meta.Mode {

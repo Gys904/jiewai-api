@@ -112,20 +112,6 @@ type Message struct {
 	Message string `json:"message"`
 }
 
-type Version struct {
-	Version string `json:"version"`
-}
-
-type Units struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
-}
-
-type ChatEntry struct {
-	Role    string `json:"role"`
-	Message string `json:"message"`
-}
-
 type Meta struct {
 	APIVersion  APIVersion  `json:"api_version"`
 	BilledUnits BilledUnits `json:"billed_units"`

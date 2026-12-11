@@ -161,7 +161,7 @@ export function RedemptionPage() {
         )}
       />
 
-      {list.error && <AdminNotice status='danger'>{list.error}</AdminNotice>}
+      {list.error && <AdminNotice>{list.error}</AdminNotice>}
 
       <Table aria-busy={list.isLoading}>
         <Table.ScrollContainer>

@@ -22,7 +22,14 @@ import (
 
 type textPrice struct {
 	textRates
-	fast *textRates
+	fast         *textRates
+	contextTiers []contextTextRates
+}
+
+type contextTextRates struct {
+	minInputTokens int64
+	standard       textRates
+	fast           *textRates
 }
 
 type textRates struct {
@@ -77,10 +84,13 @@ func newTextPrice(meta *meta.Meta, priceModel string, units model.ModelPriceRate
 		scale.Quo(scale, big.NewRat(model.TokensPerMillion, 1))
 	}
 	toRate := func(unit float64) *big.Rat { return new(big.Rat).Mul(decimalRat(unit), scale) }
-	build := func(override model.FastPrices) textRates {
+	build := func(tier model.ContextPriceTier, fast bool) textRates {
 		prices := basePrices
 		if fixed {
-			unit := priceOr(override.RequestPrice, *units.RequestPrice)
+			unit := *units.RequestPrice
+			if fast {
+				unit = priceOr(units.Fast.RequestPrice, unit)
+			}
 			prices.RequestPrice = &unit
 			return textRates{
 				requestRate: toRate(unit),
@@ -88,8 +98,18 @@ func newTextPrice(meta *meta.Meta, priceModel string, units model.ModelPriceRate
 				logPrices:   &prices,
 			}
 		}
-		input := priceOr(override.InputPrice, *units.InputPrice)
-		output := priceOr(override.OutputPrice, *units.OutputPrice)
+		standardInput := priceOr(tier.InputPrice, *units.InputPrice)
+		input, output := standardInput, priceOr(tier.OutputPrice, *units.OutputPrice)
+		var fastOverrides [2]*model.FastPrices
+		if fast {
+			fastOverrides = [2]*model.FastPrices{units.Fast, tier.Fast}
+		}
+		for _, override := range fastOverrides {
+			if override != nil {
+				input = priceOr(override.InputPrice, input)
+				output = priceOr(override.OutputPrice, output)
+			}
+		}
 		prices.InputPrice, prices.OutputPrice = &input, &output
 		rates := textRates{
 			inputRate:  toRate(input),
@@ -103,14 +123,20 @@ func newTextPrice(meta *meta.Meta, priceModel string, units model.ModelPriceRate
 			}
 			return rates
 		}
-		// Blank Fast prices inherit the effective standard item, including inherited cache prices.
-		read := priceOr(cache.ReadPrice, *units.InputPrice)
-		write := priceOr(cache.WritePrice, *units.InputPrice)
-		longWrite := priceOr(cache.LongWritePrice, write)
-		if overrides := override.Cache; overrides != nil {
-			read = priceOr(overrides.ReadPrice, read)
-			write = priceOr(overrides.WritePrice, write)
-			longWrite = priceOr(overrides.LongWritePrice, longWrite)
+		var intervalCache model.CachePrices
+		if tier.Cache != nil {
+			intervalCache = *tier.Cache
+		}
+		read := priceOr(intervalCache.ReadPrice, priceOr(cache.ReadPrice, standardInput))
+		write := priceOr(intervalCache.WritePrice, priceOr(cache.WritePrice, standardInput))
+		longWrite := priceOr(intervalCache.LongWritePrice, priceOr(cache.LongWritePrice, write))
+		// Fast inherits the selected standard item unless that item is explicitly overridden.
+		for _, override := range fastOverrides {
+			if override != nil && override.Cache != nil {
+				read = priceOr(override.Cache.ReadPrice, read)
+				write = priceOr(override.Cache.WritePrice, write)
+				longWrite = priceOr(override.Cache.LongWritePrice, longWrite)
+			}
 		}
 		rates.cache = &textCachePrice{
 			readRate: toRate(read), independent: cacheType == channeltype.CachePricingClaude,
@@ -139,10 +165,22 @@ func newTextPrice(meta *meta.Meta, priceModel string, units model.ModelPriceRate
 		rates.logContent += "\n" + version
 		return rates
 	}
-	price := textPrice{textRates: build(model.FastPrices{})}
+	base := model.ContextPriceTier{}
+	price := textPrice{textRates: build(base, false)}
 	if meta.OutboundFast && units.Fast != nil && (fixed || units.RequestPrice == nil) {
-		fast := build(*units.Fast)
+		fast := build(base, true)
 		price.fast = &fast
+	}
+	if cachedGeneration && units.RequestPrice == nil && channeltype.SupportsContextPricing(meta.ChannelType) && len(units.ContextTiers) > 0 {
+		price.contextTiers = make([]contextTextRates, 0, len(units.ContextTiers))
+		for _, tier := range units.ContextTiers {
+			rate := contextTextRates{minInputTokens: tier.MinInputTokens, standard: build(tier, false)}
+			if meta.OutboundFast && (units.Fast != nil || tier.Fast != nil) {
+				fast := build(tier, true)
+				rate.fast = &fast
+			}
+			price.contextTiers = append(price.contextTiers, rate)
+		}
 	}
 	return price, nil
 }
@@ -164,7 +202,13 @@ func decimalRat(value float64) *big.Rat {
 	return number
 }
 
-func (price textPrice) forUsage(meta *meta.Meta, usage *relaymodel.Usage, snapshot *model.LogBilling) (textRates, string) {
+// forUsage selects rates and normalizes the request-local copy of the usage for billing.
+func (price textPrice) forUsage(meta *meta.Meta, usage *relaymodel.Usage, snapshot *model.LogBilling) (textRates, string, error) {
+	if len(price.contextTiers) > 0 {
+		if err := price.selectContext(meta.PromptTokens, usage, snapshot); err != nil {
+			return textRates{}, "", err
+		}
+	}
 	snapshot.OutboundTier, snapshot.BilledTier = "standard", "standard"
 	observed := "上游未确认"
 	standard := false
@@ -184,7 +228,7 @@ func (price textPrice) forUsage(meta *meta.Meta, usage *relaymodel.Usage, snapsh
 		observed = "Ultra Fast"
 	}
 	if !meta.FastRequested && !meta.OutboundFast && observed != "Fast" {
-		return price.textRates, ""
+		return price.textRates, "", nil
 	}
 	outbound, billed := "标准", "标准"
 	rates := price.textRates
@@ -197,7 +241,52 @@ func (price textPrice) forUsage(meta *meta.Meta, usage *relaymodel.Usage, snapsh
 			}
 		}
 	}
-	return rates, fmt.Sprintf("出站档位 %s，回包档位 %s，计费档位 %s", outbound, observed, billed)
+	return rates, fmt.Sprintf("出站档位 %s，回包档位 %s，计费档位 %s", outbound, observed, billed), nil
+}
+
+func (price *textPrice) selectContext(estimatedInput int, usage *relaymodel.Usage, snapshot *model.LogBilling) error {
+	input := usage.ContextInput
+	if input == nil {
+		// Without an adapter's metering evidence, use the original unbuffered estimate.
+		input = &relaymodel.InputContext{Tokens: int64(estimatedInput), Estimated: true, MissingPrompt: true}
+	}
+	if input.Tokens < 0 || input.Tokens > int64(math.MaxInt) {
+		return errors.New("full input token count is out of range")
+	}
+	context := &model.LogBillingContext{InputTokens: input.Tokens, Source: "upstream"}
+	if input.Estimated {
+		context.Source = "estimated"
+	}
+	for i := range price.contextTiers {
+		tier := &price.contextTiers[i]
+		if input.Tokens < tier.minInputTokens {
+			context.MaxInputTokens = &tier.minInputTokens
+			break
+		}
+		context.MinInputTokens = tier.minInputTokens
+		price.textRates, price.fast = tier.standard, tier.fast
+	}
+	snapshot.Context = context
+
+	// Inclusive sources already count cache in the full input. Claude's reported
+	// ordinary input is separate; a full-input fallback cannot be split again.
+	if !input.IndependentCache || input.MissingPrompt {
+		usage.PromptTokens = int(input.Tokens)
+		usage.Estimated = usage.Estimated || input.Estimated
+	}
+	if details := usage.ContextUsage; details != nil {
+		if details.CompletionTokens != nil {
+			usage.CompletionTokens = *details.CompletionTokens
+			usage.Estimated = input.Estimated
+		}
+		if details.PromptTokensDetails != nil {
+			usage.PromptTokensDetails = details.PromptTokensDetails
+		}
+	}
+	if input.MissingPrompt {
+		usage.Cache, usage.PromptTokensDetails = nil, nil
+	}
+	return nil
 }
 
 func (price textPrice) reservation(inputTokens, maxOutputTokens, mode int) (money.Amount, error) {
@@ -213,14 +302,33 @@ func (price textPrice) reservation(inputTokens, maxOutputTokens, mode int) (mone
 			output = buffer
 		}
 	}
+	var total big.Rat
+	for _, next := range price.contextTiers {
+		if next.minInputTokens > input {
+			break
+		}
+		// Within an interval the nonnegative input rates make its largest
+		// possible input the worst case. Rates can decrease at a boundary.
+		if cost := price.estimateMaximum(next.minInputTokens-1, output); cost.Cmp(&total) > 0 {
+			total.Set(cost)
+		}
+		price.textRates, price.fast = next.standard, next.fast
+	}
+	if cost := price.estimateMaximum(input, output); cost.Cmp(&total) > 0 {
+		total.Set(cost)
+	}
+	return money.Ceil(&total)
+}
+
+func (price textPrice) estimateMaximum(input, output int64) *big.Rat {
 	total := price.textRates.estimate(input, output)
 	if price.fast != nil {
-		// Either set of prices may apply once the upstream reports its tier.
+		// An outbound Fast request can still be settled at the standard rate.
 		if fast := price.fast.estimate(input, output); fast.Cmp(total) > 0 {
-			total = fast
+			return fast
 		}
 	}
-	return money.Ceil(total)
+	return total
 }
 
 func (price textRates) estimate(input, output int64) *big.Rat {

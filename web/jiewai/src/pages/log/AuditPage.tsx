@@ -107,11 +107,58 @@ const SNAPSHOT_LABELS = {
   number_value: '数值', cutoff: '截止时间', count: '记录数',
 }
 
+const TOKEN_PRICE_KEYS = ['input_price', 'output_price']
+const CACHE_PRICE_KEYS = ['read_price', 'write_price', 'long_write_price']
 const PRICE_KEYS = new Set([
-  'input_price', 'output_price', 'request_price', 'read_price', 'write_price', 'long_write_price',
+  ...TOKEN_PRICE_KEYS, ...CACHE_PRICE_KEYS, 'request_price',
   'cache_read_price', 'cache_write_price', 'cache_long_write_price', 'cache', 'fast',
   ...Object.values(MODEL_UNIT_PRICE_FIELDS),
 ])
+
+function isSnapshotObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function snapshotRateNumbers(value: Record<string, unknown>, keys: readonly string[]) {
+  return Object.fromEntries(Object.entries(value).filter(([key, field]) => (
+    keys.includes(key) && typeof field === 'number' && Number.isFinite(field) && field >= 0
+  )))
+}
+
+function snapshotTierRates(value: Record<string, unknown>) {
+  return {
+    ...snapshotRateNumbers(value, TOKEN_PRICE_KEYS),
+    cache: isSnapshotObject(value.cache) ? snapshotRateNumbers(value.cache, CACHE_PRICE_KEYS) : undefined,
+  }
+}
+
+function snapshotContextTiers(value: unknown) {
+  if (!Array.isArray(value)) return undefined
+  return value.flatMap((tier: unknown) => {
+    if (!isSnapshotObject(tier)) return []
+    const { min_input_tokens: min, fast } = tier
+    if (typeof min !== 'number' || !Number.isSafeInteger(min) || min < 0) return []
+    return [{
+      min_input_tokens: min,
+      ...snapshotTierRates(tier),
+      fast: isSnapshotObject(fast) ? snapshotTierRates(fast) : undefined,
+    }]
+  })
+}
+
+function snapshotPrices(value: Record<string, unknown>, includeContextTiers = true): Record<string, unknown> {
+  const prices: Record<string, unknown> = {}
+  for (const [name, field] of Object.entries(value)) {
+    if (includeContextTiers && name === 'context_tiers') {
+      prices[name] = snapshotContextTiers(field)
+      continue
+    }
+    if (!PRICE_KEYS.has(name)) continue
+    if (typeof field === 'number' && Number.isFinite(field)) prices[name] = field
+    else if ((name === 'cache' || name === 'fast') && isSnapshotObject(field)) prices[name] = snapshotPrices(field, false)
+  }
+  return prices
+}
 
 function snapshotText(key: string, value: unknown, unit?: string): string | undefined {
   if (key === 'amount' || key === 'amount_delta') return typeof value === 'string' ? formatAmount(value, unit) : undefined
@@ -122,15 +169,7 @@ function snapshotText(key: string, value: unknown, unit?: string): string | unde
   }
   if (typeof value === 'boolean') return i18n.t(value ? '是' : '否')
   if (typeof value === 'string' && key === 'group') return value || '—'
-  if (key === 'prices' && value !== null && typeof value === 'object' && !Array.isArray(value)) {
-    return JSON.stringify(value, (name, field: unknown) => {
-      if (name === '') return field
-      if (!PRICE_KEYS.has(name)) return undefined
-      if (typeof field === 'number' && Number.isFinite(field)) return field
-      if ((name === 'cache' || name === 'fast') && field !== null && typeof field === 'object' && !Array.isArray(field)) return field
-      return undefined
-    }, 2)
-  }
+  if (key === 'prices' && isSnapshotObject(value)) return JSON.stringify(snapshotPrices(value), null, 2)
   return undefined
 }
 

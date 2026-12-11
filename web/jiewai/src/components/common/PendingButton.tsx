@@ -1,13 +1,13 @@
 import { Button, type ButtonProps } from '@heroui/react'
 import type { ReactNode } from 'react'
 
-export function PendingButton({ children, icon, ...props }: ButtonProps & { icon?: ReactNode }) {
+export function PendingButton({ children, icon, ...props }: Omit<ButtonProps, 'children'> & { children?: ReactNode; icon?: ReactNode }) {
   return (
     <Button {...props}>
-      {(state) => (
+      {() => (
         <>
           {icon}
-          {typeof children === 'function' ? children(state) : children}
+          {children}
         </>
       )}
     </Button>

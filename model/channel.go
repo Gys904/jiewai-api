@@ -273,10 +273,6 @@ func (channel *Channel) LoadConfig() (ChannelConfig, error) {
 	return cfg, nil
 }
 
-func DeleteChannelByStatus(status int64) (int64, error) {
-	return deleteChannelsByStatus(status)
-}
-
 func DeleteDisabledChannel() (int64, error) {
 	return deleteChannelsByStatus(ChannelStatusAutoDisabled, ChannelStatusManuallyDisabled)
 }

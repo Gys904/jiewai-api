@@ -407,7 +407,7 @@ export function AdminSettings({ section }: { section: SettingSection }) {
       {section === 'logs' && <SystemUpdateCard />}
       {error && (
         <div className='flex flex-wrap items-center gap-3'>
-          <AdminNotice status='danger'>{t(error.message)}</AdminNotice>
+          <AdminNotice>{t(error.message)}</AdminNotice>
           <Button size='sm' variant='outline' isDisabled={error.attempt !== attempt} onPress={() => setAttempt((value) => value + 1)}>
             {t('重新加载')}
           </Button>

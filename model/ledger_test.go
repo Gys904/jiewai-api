@@ -14,6 +14,7 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 
 	"jiewai-api/common"
+	"jiewai-api/common/config"
 	"jiewai-api/common/helper"
 	"jiewai-api/common/money"
 )
@@ -22,6 +23,7 @@ type ledgerTestRows struct {
 	user    User
 	token   Token
 	channel Channel
+	dsn     string
 }
 
 type ledgerTestAmounts struct {
@@ -29,11 +31,8 @@ type ledgerTestAmounts struct {
 	requests                                                int
 }
 
-func newLedgerTestRows(t *testing.T, balance, remaining money.Amount, unlimited bool) ledgerTestRows {
+func openLedgerTestDB(t *testing.T, dsn string) *gorm.DB {
 	t.Helper()
-	// Allow a competing writer to wait on both the production SQLite driver and
-	// the pure-Go driver used by the isolated runner.
-	dsn := filepath.ToSlash(filepath.Join(t.TempDir(), "ledger.sqlite")) + "?_busy_timeout=10000&_pragma=busy_timeout(10000)"
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: gormlogger.Discard})
 	if err != nil && strings.Contains(err.Error(), "go-sqlite3 requires cgo") {
 		t.Skip("SQLite tests require CGO")
@@ -47,21 +46,31 @@ func newLedgerTestRows(t *testing.T, balance, remaining money.Amount, unlimited 
 	}
 	// Exercise database locking across connections, not an in-process single-connection queue.
 	conn.SetMaxOpenConns(8)
-	previousDB, previousLogDB := DB, LOG_DB
-	DB, LOG_DB = db, db
+	return db
+}
+
+func newLedgerTestRows(t *testing.T, balance, remaining money.Amount, unlimited bool) ledgerTestRows {
+	t.Helper()
+	// Allow a competing writer to wait on both the production SQLite driver and
+	// the pure-Go driver used by the isolated runner.
+	dsn := filepath.ToSlash(filepath.Join(t.TempDir(), "ledger.sqlite")) + "?_busy_timeout=10000&_pragma=busy_timeout(10000)"
+	db := openLedgerTestDB(t, dsn)
+	previousDB, previousLogDB, previousConsume := DB, LOG_DB, config.LogConsumeEnabled
+	DB, LOG_DB, config.LogConsumeEnabled = db, db, false
 	t.Cleanup(func() {
-		DB, LOG_DB = previousDB, previousLogDB
-		if err := conn.Close(); err != nil {
-			t.Error(err)
+		current := DB
+		DB, LOG_DB, config.LogConsumeEnabled = previousDB, previousLogDB, previousConsume
+		if current != nil {
+			if err := closeDB(current); err != nil {
+				t.Error(err)
+			}
 		}
 	})
-	if err := db.Exec("PRAGMA journal_mode=WAL").Error; err != nil {
+	ledgerTestExec(t, "PRAGMA journal_mode=WAL")
+	if err := db.AutoMigrate(&User{}, &Token{}, &Channel{}, &Redemption{}, &Log{}, &RelayCharge{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&User{}, &Token{}, &Channel{}, &Redemption{}, &Log{}); err != nil {
-		t.Fatal(err)
-	}
-	rows := ledgerTestRows{user: User{Username: "ledger-fixture", Password: "fixture", Balance: balance}}
+	rows := ledgerTestRows{user: User{Username: "ledger-fixture", Password: "fixture", Balance: balance}, dsn: dsn}
 	if err := db.Create(&rows.user).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -73,6 +82,25 @@ func newLedgerTestRows(t *testing.T, balance, remaining money.Amount, unlimited 
 		t.Fatal(err)
 	}
 	return rows
+}
+
+func (rows ledgerTestRows) reopen(t *testing.T) {
+	t.Helper()
+	current := DB
+	DB, LOG_DB = nil, nil
+	if err := closeDB(current); err != nil {
+		t.Fatal(err)
+	}
+	// Reopen the same file with a new connection pool, without reseeding or migrating it.
+	db := openLedgerTestDB(t, rows.dsn)
+	DB, LOG_DB = db, db
+}
+
+func ledgerTestExec(t *testing.T, query string) {
+	t.Helper()
+	if err := DB.Exec(query).Error; err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (rows ledgerTestRows) assertAmounts(t *testing.T, want ledgerTestAmounts) {
@@ -239,25 +267,28 @@ func TestZeroHoldRefundDoesNotNeedDatabase(t *testing.T) {
 func TestChargeReservationRollsBackAndCanRetry(t *testing.T) {
 	ctx := context.Background()
 	rows := newLedgerTestRows(t, 100, 80, false)
-	exec := func(sql string) {
-		t.Helper()
-		if err := DB.Exec(sql).Error; err != nil {
-			t.Fatal(err)
+	for _, fault := range []struct{ name, target string }{
+		{"reject_token", "BEFORE UPDATE OF remaining_amount ON tokens"},
+		{"reject_hold", "BEFORE INSERT ON relay_charges"},
+	} {
+		ledgerTestExec(t, "CREATE TRIGGER "+fault.name+" "+fault.target+" BEGIN SELECT RAISE(ABORT, 'fixture reservation error'); END")
+		if hold, err := ReserveCharge(ctx, rows.user.Id, rows.token.Id, 50); err == nil || hold != nil {
+			t.Fatalf("%s: failed reservation returned %v, %v", fault.name, hold, err)
 		}
+		rows.assertAmounts(t, ledgerTestAmounts{balance: 100, remaining: 80})
+		var count int64
+		if err := DB.Model(&RelayCharge{}).Count(&count).Error; err != nil || count != 0 {
+			t.Fatalf("%s: durable holds = %d, %v; want none", fault.name, count, err)
+		}
+		ledgerTestExec(t, "DROP TRIGGER "+fault.name)
 	}
-	exec(`CREATE TRIGGER reject_token BEFORE UPDATE OF remaining_amount ON tokens BEGIN SELECT RAISE(ABORT, 'fixture token error'); END`)
-	if hold, err := ReserveCharge(ctx, rows.user.Id, rows.token.Id, 50); err == nil || hold != nil {
-		t.Fatalf("failed token debit returned %v, %v", hold, err)
-	}
-	rows.assertAmounts(t, ledgerTestAmounts{balance: 100, remaining: 80})
-	exec("DROP TRIGGER reject_token")
 	hold := rows.reserve(t, 50)
-	exec(`CREATE TRIGGER reject_channel BEFORE UPDATE OF spent_amount ON channels BEGIN SELECT RAISE(ABORT, 'fixture channel error'); END`)
+	ledgerTestExec(t, `CREATE TRIGGER reject_channel BEFORE UPDATE OF spent_amount ON channels BEGIN SELECT RAISE(ABORT, 'fixture channel error'); END`)
 	if err := hold.Settle(ctx, 30, rows.channel.Id); err == nil {
 		t.Fatal("expected channel write to reject settlement")
 	}
 	rows.assertAmounts(t, ledgerTestAmounts{balance: 50, remaining: 30})
-	exec("DROP TRIGGER reject_channel")
+	ledgerTestExec(t, "DROP TRIGGER reject_channel")
 	if err := hold.Settle(ctx, 30, rows.channel.Id); err != nil {
 		t.Fatal(err)
 	}
@@ -413,10 +444,17 @@ func TestWalletMathRejectsOverflow(t *testing.T) {
 		t.Fatal("expected channel total overflow to reject settlement")
 	}
 	rows.assertAmounts(t, ledgerTestAmounts{balance: 90, remaining: 70, channelSpent: math.MaxInt64})
-	if err := hold.Refund(ctx); err != nil {
+	if err := hold.Refund(ctx); err == nil {
+		t.Fatal("failed settlement with a saved actual amount must not change to a refund")
+	}
+	rows.assertAmounts(t, ledgerTestAmounts{balance: 90, remaining: 70, channelSpent: math.MaxInt64})
+	if err := DB.Model(&rows.channel).Update("spent_amount", money.Amount(0)).Error; err != nil {
 		t.Fatal(err)
 	}
-	rows.assertAmounts(t, ledgerTestAmounts{balance: 100, remaining: 80, channelSpent: math.MaxInt64})
+	if err := hold.Settle(ctx, 12, rows.channel.Id); err != nil {
+		t.Fatal(err)
+	}
+	rows.assertAmounts(t, ledgerTestAmounts{balance: 88, remaining: 68, userSpent: 12, tokenSpent: 12, channelSpent: 12, requests: 1})
 
 	patch := User{Id: rows.user.Id, DisplayName: "overflow patch"}
 	min := money.Amount(math.MinInt64)
@@ -424,7 +462,7 @@ func TestWalletMathRejectsOverflow(t *testing.T) {
 		t.Fatal("expected an unrepresentable adjustment delta to reject the entire edit")
 	}
 	user, err := GetUserById(rows.user.Id, true)
-	if err != nil || user.Balance != 100 || user.DisplayName != "" {
+	if err != nil || user.Balance != 88 || user.DisplayName != "" {
 		t.Fatalf("account after failed admin edit = %+v, %v", user, err)
 	}
 }

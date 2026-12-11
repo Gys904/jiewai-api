@@ -20,12 +20,8 @@ type responseObject struct {
 	Status      string                    `json:"status"`
 	Error       *model.Error              `json:"error"`
 	ServiceTier model.ReportedServiceTier `json:"service_tier"`
-	Usage       *struct {
-		Input        int                        `json:"input_tokens"`
-		Output       int                        `json:"output_tokens"`
-		InputDetails *model.PromptTokensDetails `json:"input_tokens_details"`
-	} `json:"usage"`
-	Output []struct {
+	Usage       *responseUsage            `json:"usage"`
+	Output      []struct {
 		Arguments string `json:"arguments"`
 		Content   []struct {
 			Text    string `json:"text"`
@@ -34,16 +30,43 @@ type responseObject struct {
 	} `json:"output"`
 }
 
-func (response responseObject) usage(meta *meta.Meta, deltas string) *model.Usage {
+type responseUsage struct {
+	Input        *int                       `json:"input_tokens"`
+	Output       *int                       `json:"output_tokens"`
+	Total        json.RawMessage            `json:"total_tokens"`
+	InputDetails *model.PromptTokensDetails `json:"input_tokens_details"`
+}
+
+func (response responseObject) reportedTokens() reportedTokenCounts {
+	if response.Usage == nil {
+		return reportedTokenCounts{}
+	}
+	usage := response.Usage
+	// Consider the optional total as context evidence only when it decodes as an integer.
+	var total *int
+	if usage.Input == nil && len(usage.Total) != 0 && json.Unmarshal(usage.Total, &total) != nil {
+		total = nil
+	}
+	return reportedTokenCounts{PromptTokens: usage.Input, CompletionTokens: usage.Output, TotalTokens: total}
+}
+
+func (response responseObject) usage(meta *meta.Meta, deltas string, counts reportedTokenCounts) *model.Usage {
+	contextInput := counts.contextInput(meta.PromptTokens)
 	if response.Usage != nil {
-		return &model.Usage{
-			PromptTokens:        response.Usage.Input,
-			CompletionTokens:    response.Usage.Output,
-			TotalTokens:         response.Usage.Input + response.Usage.Output,
+		usage := &model.Usage{
+			ContextInput:        contextInput,
 			PromptTokensDetails: response.Usage.InputDetails,
 			RequestIncomplete:   response.Status == "incomplete",
 			ServiceTier:         string(response.ServiceTier),
 		}
+		if response.Usage.Input != nil {
+			usage.PromptTokens = *response.Usage.Input
+		}
+		if response.Usage.Output != nil {
+			usage.CompletionTokens = *response.Usage.Output
+		}
+		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+		return usage
 	}
 	var output strings.Builder
 	for _, item := range response.Output {
@@ -57,6 +80,7 @@ func (response responseObject) usage(meta *meta.Meta, deltas string) *model.Usag
 		deltas = output.String()
 	}
 	usage := ResponseText2Usage(deltas, meta.ActualModelName, meta.PromptTokens)
+	usage.ContextInput = contextInput
 	usage.RequestIncomplete = response.Status == "incomplete"
 	usage.ServiceTier = string(response.ServiceTier)
 	return usage
@@ -82,12 +106,13 @@ func handleResponses(c *gin.Context, resp *http.Response, meta *meta.Meta) (*mod
 		return nil, ErrorWrapper(errors.New("upstream did not return a completed response"), "invalid_responses_body", http.StatusBadGateway)
 	}
 	c.Data(resp.StatusCode, "application/json", body)
-	return result.usage(meta, ""), nil
+	return result.usage(meta, "", result.reportedTokens()), nil
 }
 
 func streamResponses(c *gin.Context, body io.Reader, meta *meta.Meta) (usage *model.Usage, failure *model.ErrorWithStatusCode) {
 	scanner := adaptor.NewStreamScanner(body)
 	var eventLines, data, deltas strings.Builder
+	var usageEvidence streamUsageEvidence
 	var sequence int
 	common.SetEventStreamHeaders(c)
 	defer func() {
@@ -135,6 +160,11 @@ func streamResponses(c *gin.Context, body io.Reader, meta *meta.Meta) (usage *mo
 		if event.Sequence > sequence {
 			sequence = event.Sequence
 		}
+		var currentCounts reportedTokenCounts
+		if event.Response != nil && event.Response.Usage != nil {
+			currentCounts = event.Response.reportedTokens()
+			usageEvidence.observe(currentCounts, event.Response.Usage.InputDetails)
+		}
 		if !c.Writer.Written() && event.Type == "error" {
 			return nil, &model.ErrorWithStatusCode{Error: model.Error{Message: event.Message, Code: event.Code, Type: "upstream_error"}, StatusCode: http.StatusBadGateway}
 		}
@@ -155,7 +185,8 @@ func streamResponses(c *gin.Context, body io.Reader, meta *meta.Meta) (usage *mo
 
 		switch event.Type {
 		case "response.completed", "response.incomplete":
-			usage := event.Response.usage(meta, deltas.String())
+			usage := event.Response.usage(meta, deltas.String(), usageEvidence.counts)
+			usage.ContextUsage = usageEvidence.missingFields(currentCounts.CompletionTokens, usage.PromptTokensDetails, usage.ContextInput)
 			usage.RequestIncomplete = usage.RequestIncomplete || event.Type == "response.incomplete"
 			return usage, nil
 		case "response.output_text.delta", "response.refusal.delta", "response.function_call_arguments.delta", "response.reasoning_summary_text.delta":

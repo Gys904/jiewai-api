@@ -3,12 +3,9 @@ import { Alert, AlertDialog, Button } from '@heroui/react'
 import { useTranslation } from 'react-i18next'
 import { PendingButton } from '../../components/common/PendingButton'
 
-export function AdminNotice({ status, children }: {
-  status: 'success' | 'danger' | 'warning'
-  children: ReactNode
-}) {
+export function AdminNotice({ children }: { children: ReactNode }) {
   return (
-    <Alert status={status} role={status === 'success' ? 'status' : 'alert'}>
+    <Alert status='danger' role='alert'>
       <Alert.Indicator />
       <Alert.Content className='min-w-0'><Alert.Description className='wrap-anywhere'>{children}</Alert.Description></Alert.Content>
     </Alert>

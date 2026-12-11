@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 
@@ -52,6 +53,8 @@ func StreamHandler(c *gin.Context, resp *http.Response, relayMode int) (*model.E
 	defer resp.Body.Close()
 	var responseText strings.Builder
 	var usage *model.Usage
+	var latestOutput *int
+	var usageEvidence streamUsageEvidence
 	var tier streamTierEvidence
 	finished := make(map[int]bool)
 	choicesComplete := func() bool {
@@ -73,6 +76,8 @@ func StreamHandler(c *gin.Context, resp *http.Response, relayMode int) (*model.E
 		if usage != nil {
 			usage.RequestIncomplete = incomplete
 			usage.ServiceTier = serviceTier
+			usage.ContextInput = usageEvidence.counts.observedContext()
+			usage.ContextUsage = usageEvidence.missingFields(latestOutput, usage.PromptTokensDetails, usage.ContextInput)
 		}
 		render.Done(c)
 		return usage
@@ -95,7 +100,7 @@ func StreamHandler(c *gin.Context, resp *http.Response, relayMode int) (*model.E
 				Text         string        `json:"text"`
 				FinishReason *string       `json:"finish_reason"`
 			} `json:"choices"`
-			Usage       *model.Usage              `json:"usage"`
+			Usage       *reportedTextUsage        `json:"usage"`
 			Error       *model.Error              `json:"error"`
 			ServiceTier model.ReportedServiceTier `json:"service_tier"`
 		}
@@ -106,7 +111,12 @@ func StreamHandler(c *gin.Context, resp *http.Response, relayMode int) (*model.E
 			return &model.ErrorWithStatusCode{Error: *event.Error, StatusCode: http.StatusBadGateway}, "", nil
 		}
 		if event.Usage != nil {
-			usage = event.Usage
+			current := event.Usage.usage()
+			usage = &current
+			if relayMode == relaymode.ChatCompletions {
+				latestOutput = event.Usage.CompletionTokens
+				usageEvidence.observe(event.Usage.reportedTokenCounts, event.Usage.PromptTokensDetails)
+			}
 		}
 		var hasFinishedChoice bool
 		for _, choice := range event.Choices {
@@ -125,7 +135,7 @@ func StreamHandler(c *gin.Context, resp *http.Response, relayMode int) (*model.E
 			// Usage-only frames and finishing choices can confirm or supersede an
 			// earlier tier. A conflict at the best available rank stays unknown.
 			rank := 0
-			if len(event.Choices) == 0 && hasReportedUsage(event.Usage) {
+			if len(event.Choices) == 0 && event.Usage != nil && hasReportedUsage(usage) {
 				rank = 2
 			} else if hasFinishedChoice {
 				rank = 1
@@ -148,7 +158,7 @@ func StreamHandler(c *gin.Context, resp *http.Response, relayMode int) (*model.E
 }
 
 func Handler(c *gin.Context, resp *http.Response, promptTokens int, modelName string) (*model.ErrorWithStatusCode, *model.Usage) {
-	var textResponse SlimTextResponse
+	var textResponse nonStreamTextResponse
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return ErrorWrapper(err, "read_response_body_failed", http.StatusInternalServerError), nil
@@ -187,24 +197,55 @@ func Handler(c *gin.Context, resp *http.Response, promptTokens int, modelName st
 		return ErrorWrapper(err, "close_response_body_failed", http.StatusInternalServerError), nil
 	}
 
-	choicesComplete := len(textResponse.Choices) > 0
-	for _, choice := range textResponse.Choices {
-		choicesComplete = choicesComplete && hasFinishReason(choice.FinishReason)
+	return nil, textResponse.billingUsage(promptTokens, modelName)
+}
+
+func (r *nonStreamTextResponse) billingUsage(promptTokens int, modelName string) *model.Usage {
+	reported := r.Usage
+	if reported == nil {
+		reported = &reportedTextUsage{}
 	}
-	complete := hasReportedUsage(&textResponse.Usage) || choicesComplete
-	if textResponse.Usage.TotalTokens == 0 || (textResponse.Usage.PromptTokens == 0 && textResponse.Usage.CompletionTokens == 0) {
-		completionTokens := 0
-		for _, choice := range textResponse.Choices {
-			completionTokens += CountTokenText(choice.Message.StringContent(), modelName)
-		}
-		textResponse.Usage = model.Usage{
-			PromptTokens:     promptTokens,
-			CompletionTokens: completionTokens,
-			TotalTokens:      promptTokens + completionTokens,
-			Estimated:        true,
+	usage := reported.usage()
+	usage.ServiceTier = string(r.ServiceTier)
+	usage.ContextInput = reported.contextInput(promptTokens)
+	if reported.PromptTokens == nil {
+		usage.PromptTokensDetails = nil
+	}
+	if reported.CompletionTokens == nil {
+		usage.CompletionTokensDetails = nil
+	}
+
+	choicesComplete := len(r.Choices) > 0
+	for _, choice := range r.Choices {
+		if !hasFinishReason(choice.FinishReason) {
+			choicesComplete = false
+			break
 		}
 	}
-	textResponse.Usage.RequestIncomplete = !complete
-	textResponse.Usage.ServiceTier = string(textResponse.ServiceTier)
-	return nil, &textResponse.Usage
+	// Estimation is not evidence that the upstream completed a request.
+	usage.RequestIncomplete = !hasReportedUsage(&usage) && !choicesComplete
+
+	if reported.PromptTokens == nil {
+		usage.PromptTokens = promptTokens
+		usage.Estimated = true
+	}
+	// Input-only responses have no choices and need no completion estimate.
+	if reported.CompletionTokens == nil && len(r.Choices) > 0 {
+		usage.Estimated = true
+		for _, choice := range r.Choices {
+			text := conv.AsString(choice.Text)
+			if text == "" {
+				text = choice.Message.StringContent()
+			}
+			if text != "" {
+				usage.CompletionTokens += CountTokenText(text, modelName)
+			}
+		}
+	}
+	// Settlement validates the billing splits. Do not sum invalid counts or wrap an unrepresentable total.
+	if reported.TotalTokens == nil && usage.PromptTokens >= 0 && usage.CompletionTokens >= 0 &&
+		usage.PromptTokens <= math.MaxInt-usage.CompletionTokens {
+		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+	}
+	return &usage
 }

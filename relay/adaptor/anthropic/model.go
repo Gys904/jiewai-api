@@ -8,10 +8,6 @@ import (
 
 // https://docs.anthropic.com/claude/reference/messages_post
 
-type Metadata struct {
-	UserId string `json:"user_id"`
-}
-
 type ImageSource struct {
 	Type      string `json:"type"`
 	MediaType string `json:"media_type"`
@@ -60,7 +56,6 @@ type Request struct {
 	Speed         string    `json:"speed,omitempty"`
 	Tools         []Tool    `json:"tools,omitempty"`
 	ToolChoice    any       `json:"tool_choice,omitempty"`
-	//Metadata    `json:"metadata,omitempty"`
 }
 
 type Usage struct {
@@ -132,6 +127,19 @@ type StreamResponse struct {
 	Delta        *Delta    `json:"delta"`
 	Usage        *Usage    `json:"usage"`
 	Error        Error     `json:"error"`
+}
+
+// These decoding views distinguish absent usage counters from explicit zero in
+// the converted relay, while Response and StreamResponse also serve Bedrock.
+type meteredResponse struct {
+	Response
+	Usage *nativeUsage `json:"usage"`
+}
+
+type meteredStreamResponse struct {
+	StreamResponse
+	Message *meteredResponse `json:"message"`
+	Usage   *nativeUsage     `json:"usage"`
 }
 
 // The native response structs decode only fields used for validation and billing.

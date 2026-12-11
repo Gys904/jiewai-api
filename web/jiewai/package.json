@@ -13,7 +13,6 @@
     "@heroui/styles": "^3.2.8",
     "@iconify/react": "^6.0.4",
     "@internationalized/date": "3.12.4",
-    "@lobehub/icons": "^6.21.0",
     "dompurify": "3.5.1",
     "i18next": "27.2.10",
     "lucide-react": "^1.86.0",

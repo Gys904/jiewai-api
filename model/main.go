@@ -135,7 +135,10 @@ func InitDatabases() error {
 	if LOG_DB != DB {
 		setDBConns(LOG_DB)
 	}
+	return initDatabaseSchemas()
+}
 
+func initDatabaseSchemas() error {
 	// Do not add empty balance columns to a database whose authoritative
 	// balances are still in quota points. No data migration is supported.
 	if err := rejectLegacyLedger(DB, map[string]string{
@@ -149,6 +152,11 @@ func InitDatabases() error {
 		}
 	}
 	if !config.IsMasterNode {
+		// Resolve the table as relay queries do, including PostgreSQL's search path.
+		var probe int
+		if err := DB.Raw("SELECT 1 FROM relay_charges WHERE 1 = 0").Scan(&probe).Error; err != nil {
+			return fmt.Errorf("main database: relay_charges table is unavailable; run a master node to migrate the amount schema: %w", err)
+		}
 		return nil
 	}
 	if err := migrateDB(); err != nil {
@@ -218,7 +226,7 @@ func migrateDB() error {
 	if err = DB.AutoMigrate(&Token{}); err != nil {
 		return err
 	}
-	if err = DB.AutoMigrate(&User{}, &SystemToken{}); err != nil {
+	if err = DB.AutoMigrate(&User{}, &SystemToken{}, &RelayCharge{}); err != nil {
 		return err
 	}
 	if err = DB.AutoMigrate(&Option{}); err != nil {
