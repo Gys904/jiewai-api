@@ -14,9 +14,11 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"jiewai-api/common"
+	"jiewai-api/common/ctxkey"
 	"jiewai-api/common/helper"
 	"jiewai-api/common/logger"
 	"jiewai-api/common/render"
+	"jiewai-api/model"
 	"jiewai-api/relay/relaymode"
 )
 
@@ -49,7 +51,8 @@ func getRequestModel(c *gin.Context) (string, error) {
 	if path == relaymode.AnthropicMessagesPath {
 		return readAnthropicModel(c)
 	}
-	switch relaymode.GetByPath(path) {
+	mode := relaymode.GetByPath(path)
+	switch mode {
 	case relaymode.AudioSpeech:
 		return readAudioModel(c)
 	case relaymode.AudioTranscription, relaymode.AudioTranslation:
@@ -63,6 +66,14 @@ func getRequestModel(c *gin.Context) (string, error) {
 	err := common.UnmarshalBodyReusable(c, &modelRequest)
 	if err != nil {
 		return "", fmt.Errorf("common.UnmarshalBodyReusable failed: %w", err)
+	}
+	if mode == relaymode.ChatCompletions && len(modelRequest.ReasoningEffort) > 0 {
+		// Leave type errors to the ordinary Chat validator. Omission and null
+		// do not opt a request into capability-aware routing.
+		var effort *string
+		if json.Unmarshal(modelRequest.ReasoningEffort, &effort) == nil && effort != nil {
+			c.Set(ctxkey.ChatReasoning, &model.ChatReasoningRequest{Effort: *effort})
+		}
 	}
 	if strings.HasPrefix(c.Request.URL.Path, "/v1/moderations") {
 		if modelRequest.Model == "" {

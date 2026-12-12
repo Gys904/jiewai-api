@@ -33,7 +33,8 @@ type Token struct {
 	RemainingAmount money.Amount `json:"remaining_amount" gorm:"type:bigint;not null;default:0"`
 	UnlimitedQuota  bool         `json:"unlimited_quota" gorm:"default:false"`
 	SpentAmount     money.Amount `json:"spent_amount" gorm:"type:bigint;not null;default:0"`
-	Models          *string      `json:"models" gorm:"type:text"`  // allowed models
+	Models          *string      `json:"models" gorm:"type:text"` // allowed model aliases (a snapshot for group scope)
+	ModelGroupIDs   []int        `json:"model_group_ids,omitempty" gorm:"serializer:json;type:text"`
 	Subnet          *string      `json:"subnet" gorm:"default:''"` // allowed subnet
 }
 
@@ -97,6 +98,10 @@ func ValidateUserToken(key string) (*Token, error) {
 		// A temporary reservation may have used all available funds. A refund can make the key usable again.
 		return nil, ErrInsufficientTokenAmount
 	}
+	if len(token.ModelGroupIDs) != 0 && (token.Models == nil || *token.Models == "") {
+		// A missing snapshot must not make a group-scoped token unrestricted.
+		return nil, errors.New("令牌模型权限无效")
+	}
 	return &token, nil
 }
 
@@ -138,9 +143,21 @@ func (t *Token) Insert() error {
 	return DB.Create(t).Error
 }
 
-// Update only writes the remaining amount and limit mode when explicitly supplied.
+// Update preserves model permissions and only writes the remaining amount and limit mode when explicitly supplied.
 func (t *Token) Update(remaining *money.Amount, unlimited *bool) error {
-	fields := []string{"name", "expired_time", "models", "subnet"}
+	return t.update(remaining, unlimited, false)
+}
+
+// UpdateWithModelScope writes the whitelist and group IDs together with the other edited fields.
+func (t *Token) UpdateWithModelScope(remaining *money.Amount, unlimited *bool) error {
+	return t.update(remaining, unlimited, true)
+}
+
+func (t *Token) update(remaining *money.Amount, unlimited *bool, writeModelScope bool) error {
+	fields := []string{"name", "expired_time", "subnet"}
+	if writeModelScope {
+		fields = append(fields, "models", "model_group_ids")
+	}
 	if unlimited != nil {
 		t.UnlimitedQuota = *unlimited
 		fields = append(fields, "unlimited_quota")

@@ -81,6 +81,11 @@ func (a *Adaptor) ConvertRequest(c *gin.Context, relayMode int, request *model.G
 		return geminiEmbeddingRequest, nil
 	default:
 		geminiRequest := ConvertRequest(*request)
+		if relayMode == relaymode.ChatCompletions {
+			if level := c.GetString(ctxkey.GeminiChatThinkingLevel); level != "" {
+				geminiRequest.GenerationConfig.ThinkingConfig = &thinkingConfig{ThinkingLevel: level}
+			}
+		}
 		return geminiRequest, nil
 	}
 }

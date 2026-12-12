@@ -2,28 +2,25 @@ import { useEffect, useMemo, useRef, useState, type SyntheticEvent } from 'react
 import {
   Alert,
   Button,
-  ComboBox,
   Description,
   FieldError,
   Form,
   Input,
   Label,
-  ListBox,
   Modal,
   Switch,
-  Tag,
-  TagGroup,
   TextField,
   toast,
 } from '@heroui/react'
 import { useTranslation } from 'react-i18next'
 import { Navigate, useLocation, useNavigate, useOutletContext, useParams } from 'react-router'
-import { createToken, getAvailableModels, getToken, updateToken } from '../../api/token'
+import { createToken, getToken, getTokenModelOptions, updateToken } from '../../api/token'
 import { DateTimePicker } from '../../components/common/DateTimePicker'
 import { useStatus } from '../../contexts/status'
 import { amountText, parseAmount } from '../../lib/amount'
 import { hasIncompleteDateTime } from '../../lib/dateTime'
 import type { Token } from '../../types/api'
+import { createModelPermissionDraft, resolveModelPermission, TokenModelPermissions, type ModelCatalog, type ModelPermissionDraft } from './TokenModelPermissions'
 
 export type TokenSaved = (editing: boolean) => void
 
@@ -50,13 +47,8 @@ interface TokenDraft {
   expiredTime: number
   remainingAmount: string
   unlimited: boolean
-  models: string | null
+  modelPermission: ModelPermissionDraft
   subnet: string
-}
-
-interface ModelCatalog {
-  models: string[]
-  failed?: boolean
 }
 
 function createDraft(token: Token | null): TokenDraft {
@@ -66,95 +58,9 @@ function createDraft(token: Token | null): TokenDraft {
     expiredTime: token?.expired_time ?? NEVER_EXPIRES,
     remainingAmount: token?.remaining_amount ?? '',
     unlimited: token?.unlimited_quota ?? false,
-    models: token?.models ?? null,
+    modelPermission: createModelPermissionDraft(token),
     subnet: token?.subnet ?? '',
   }
-}
-
-function TokenModelPicker({ value, catalog, isDisabled, onChange }: {
-  value: string | null | undefined
-  catalog: ModelCatalog | null
-  isDisabled: boolean
-  onChange: (value: string | null) => void
-}) {
-  const { t } = useTranslation()
-  const [query, setQuery] = useState('')
-  const selected = useMemo(() => [...new Set(value?.split(',').filter(Boolean))], [value])
-  const options = useMemo(() => [...new Set([...(catalog?.models ?? []), ...selected])], [catalog, selected])
-  const alias = query.trim()
-  const hasInvalidAlias = alias.includes(',')
-  const canAddAlias = alias !== '' && !hasInvalidAlias && !options.includes(alias)
-  const catalogMessage = catalog?.failed ? t('可用模型加载失败，仍可手动添加别名。')
-    : catalog?.models.length === 0 ? t('当前账号没有可选模型，仍可手动添加别名。') : ''
-
-  return (
-    <ComboBox
-      allowsCustomValue
-      allowsEmptyCollection
-      fullWidth
-      isDisabled={isDisabled}
-      selectionMode='multiple'
-      value={selected}
-      inputValue={query}
-      onInputChange={setQuery}
-      defaultFilter={(model, input) => model.toLowerCase().includes(input.trim().toLowerCase())}
-      onChange={(keys) => {
-        const next = keys.map(String)
-        if (next.length === selected.length && next.every((model, index) => model === selected[index])) return
-        onChange(next.join(',') || null)
-        setQuery('')
-      }}
-    >
-      <Label>{t('可用模型')}</Label>
-      <ComboBox.InputGroup>
-        <Input placeholder={t('搜索模型或输入别名')} />
-        <ComboBox.Trigger aria-label={t('展开模型选项')} />
-      </ComboBox.InputGroup>
-      {selected.length > 0 && (
-        <ComboBox.Value>
-          {() => (
-            <TagGroup
-              aria-label={t('已选模型')}
-              size='sm'
-              disabledKeys={isDisabled ? selected : undefined}
-              onRemove={(keys) => onChange(selected.filter((model) => !keys.has(model)).join(',') || null)}
-            >
-              <TagGroup.List>
-                {selected.map((model) => (
-                  <Tag key={model} id={model} textValue={model} className='max-w-full'>
-                    <span className='min-w-0 wrap-break-word'>{model}</span>
-                  </Tag>
-                ))}
-              </TagGroup.List>
-            </TagGroup>
-          )}
-        </ComboBox.Value>
-      )}
-      {value !== undefined && (
-        <Description>{t('从列表选择模型或添加别名。无选择时使用账户可用的全部模型。')}</Description>
-      )}
-      {catalogMessage && <p role='status' className='text-xs text-muted'>{catalogMessage}</p>}
-      <ComboBox.Popover>
-        <ListBox selectionMode='multiple' className='max-h-56' renderEmptyState={() => {
-          if (!catalog && !hasInvalidAlias) return null
-          return <p className='p-2 text-sm text-muted'>{hasInvalidAlias ? t('模型别名不能包含逗号。') : t('没有匹配的模型')}</p>
-        }}>
-          {options.map((model) => (
-            <ListBox.Item key={model} id={model} textValue={model}>
-              <span className='min-w-0 wrap-break-word'>{model}</span>
-              <ListBox.ItemIndicator />
-            </ListBox.Item>
-          ))}
-          {canAddAlias && (
-            <ListBox.Item id={alias} textValue={alias}>
-              <span className='min-w-0 wrap-break-word'>{t('添加别名「{{name}}」', { name: alias })}</span>
-              <ListBox.ItemIndicator />
-            </ListBox.Item>
-          )}
-        </ListBox>
-      </ComboBox.Popover>
-    </ComboBox>
-  )
 }
 
 export function TokenDialog() {
@@ -187,7 +93,8 @@ function TokenEditor({ tokenId, onClose, onSaved }: EditorProps) {
   const [expiryVersion, setExpiryVersion] = useState(0)
   const [retry, setRetry] = useState(0)
   const [loadError, setLoadError] = useState<string | true | null>(null)
-  const [catalog, setCatalog] = useState<ModelCatalog | null>(null)
+  const [catalog, setCatalog] = useState<ModelCatalog>(null)
+  const [catalogAttempt, setCatalogAttempt] = useState(0)
   const [hasExpiryError, setHasExpiryError] = useState(false)
   const [pending, setPending] = useState(false)
   const saveInFlight = useRef(false)
@@ -212,15 +119,20 @@ function TokenEditor({ tokenId, onClose, onSaved }: EditorProps) {
 
   useEffect(() => {
     const controller = new AbortController()
-    getAvailableModels(controller.signal)
-      .then((models) => {
-        if (!controller.signal.aborted) setCatalog({ models: (models ?? []).filter((model) => model.trim() && !model.includes(',')) })
+    getTokenModelOptions(controller.signal)
+      .then((options) => {
+        if (!controller.signal.aborted) setCatalog(options)
       })
       .catch(() => {
-        if (!controller.signal.aborted) setCatalog({ models: [], failed: true })
+        if (!controller.signal.aborted) setCatalog('failed')
       })
     return () => controller.abort()
-  }, [])
+  }, [catalogAttempt])
+
+  const reloadCatalog = () => {
+    setCatalog(null)
+    setCatalogAttempt((attempt) => attempt + 1)
+  }
 
   const updateDraft = (patch: Partial<Omit<TokenDraft, 'original'>>) => {
     setDraft((current) => current && { ...current, ...patch })
@@ -244,6 +156,9 @@ function TokenEditor({ tokenId, onClose, onSaved }: EditorProps) {
     ? t('请输入大于或等于 0 的金额（最多 8 位小数）。') : null
   const amountLabel = t(isEditing ? '剩余额度' : '额度限制')
   const unit = status?.display_currency
+  const original = draft?.original ?? null
+  const modelPermission = draft?.modelPermission
+  const permission = useMemo(() => modelPermission ? resolveModelPermission(modelPermission, original, catalog) : null, [modelPermission, original, catalog])
 
   const close = () => {
     if (!saveInFlight.current) onClose()
@@ -251,29 +166,35 @@ function TokenEditor({ tokenId, onClose, onSaved }: EditorProps) {
 
   const onSubmit = async (event: SyntheticEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!draft || saveInFlight.current || nameError || (!unlimited && amountError)) return
+    if (!draft || !permission || saveInFlight.current || nameError || (!unlimited && amountError)) return
     if (!Number.isInteger(draft.expiredTime) || hasIncompleteDateTime(event.currentTarget)) {
       setHasExpiryError(true)
       return
     }
-    const { original } = draft
+    const { change, error: modelError } = permission
+    if (modelError) {
+      toast.danger(t(modelError))
+      return
+    }
     const input = {
       name: draft.name === original?.name && utf8.encode(draft.name).byteLength <= MAX_NAME_BYTES ? draft.name : trimmedName,
       expired_time: draft.expiredTime,
       // 不提交未修改的金额或限额模式，以免覆盖并发改动。
       remaining_amount: !unlimited && !unchangedAmount && atoms !== undefined ? amountText(atoms) : undefined,
       unlimited_quota: unlimited === original?.unlimited_quota ? undefined : unlimited,
-      models: draft.models,
       subnet: original && draft.subnet === (original.subnet ?? '') ? original.subnet : draft.subnet.trim() || null,
     }
+    const save = tokenId === undefined
+      ? change && (() => createToken({ ...input, ...change }))
+      : () => updateToken({ ...input, ...change, id: tokenId })
+    if (!save) return
     saveInFlight.current = true
     setPending(true)
     setHasExpiryError(false)
     try {
-      if (tokenId === undefined) await createToken(input)
-      else await updateToken({ ...input, id: tokenId })
+      await save()
     } catch (err) {
-      toast.danger((err instanceof Error && err.message) || t('保存失败。'))
+      toast.danger(t((err instanceof Error && err.message) || '保存失败。'))
       return
     } finally {
       saveInFlight.current = false
@@ -328,12 +249,16 @@ function TokenEditor({ tokenId, onClose, onSaved }: EditorProps) {
                       <Description>{t('最多 {{maxBytes}} 个 UTF-8 字节。', { maxBytes: MAX_NAME_BYTES })}</Description>
                       <FieldError />
                     </TextField>
-                    <TokenModelPicker
-                      value={draft?.models}
-                      catalog={draft ? catalog : null}
-                      isDisabled={isFormDisabled}
-                      onChange={(models) => updateDraft({ models })}
-                    />
+                    {modelPermission && (
+                      <TokenModelPermissions
+                        draft={modelPermission}
+                        catalog={catalog}
+                        preview={permission?.preview}
+                        isDisabled={isFormDisabled}
+                        onChange={(modelPermission) => updateDraft({ modelPermission })}
+                        onReload={reloadCatalog}
+                      />
+                    )}
                     <TextField isDisabled={isFormDisabled} name='subnet' value={draft?.subnet ?? ''} onChange={(subnet) => updateDraft({ subnet })}>
                       <Label>{t('允许的网段')}</Label>
                       <Input fullWidth placeholder={draft ? '192.168.0.0/24' : undefined} />

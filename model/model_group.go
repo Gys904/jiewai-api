@@ -42,7 +42,7 @@ func modelGroupDB(ctx context.Context) *gorm.DB {
 // ListManagedChannels selects the model catalog fields used by management and group validation.
 func ListManagedChannels(ctx context.Context) ([]Channel, error) {
 	var channels []Channel
-	err := modelGroupDB(ctx).Select("id", "type", "status", "name", "models", "model_mapping", "draft_models", "model_settings", "config", "system_prompt").
+	err := modelGroupDB(ctx).Select("id", "type", "status", "name", "models", "model_mapping", "draft_models", "model_settings", "config", "other", "system_prompt").
 		Where("type <> ? OR type IS NULL", channeltype.Proxy).Order("id ASC").Find(&channels).Error
 	return channels, err
 }

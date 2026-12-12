@@ -104,7 +104,7 @@ func TestManagedModelPublishLifecycle(t *testing.T) {
 		t.Helper()
 		for _, cached := range []bool{false, true} {
 			config.MemoryCacheEnabled = cached
-			found, err := model.CacheGetRandomSatisfiedChannel(f.user.Group, name, relaymode.ChatCompletions, false)
+			found, err := model.CacheGetRandomSatisfiedChannel(f.user.Group, name, relaymode.ChatCompletions, false, nil)
 			if wantEnabled && (err != nil || found == nil || found.Id != channel.Id) ||
 				!wantEnabled && (err == nil || found != nil) {
 				t.Fatalf("cached=%t, enabled=%t: route=%v, err=%v", cached, wantEnabled, found != nil, err)
@@ -141,10 +141,20 @@ func TestManagedModelPublishLifecycle(t *testing.T) {
 	assertRoute(false)
 
 	const prompt = "Use this model's own prompt."
-	call(http.MethodPut, bindingPath, fmt.Sprintf(`{"original_name":%q,"name":%q,"upstream":%q,"enabled":false,"expected_version":%q,"allow_fast":true,"system_prompt":%q}`,
+	call(http.MethodPut, bindingPath, fmt.Sprintf(`{"original_name":%q,"name":%q,"upstream":%q,"enabled":false,"expected_version":%q,"allow_fast":true,"system_prompt":%q,"capabilities":{"input_modalities":["image","text"],"output_modalities":["text"],"reasoning_efforts":[]}}`,
 		name, name, upstream, unpublished.Version, prompt), false, http.StatusOK, true)
-	if saved := lookup(false, true); !saved.AllowFast || !saved.SupportsFast || saved.SystemPrompt != prompt || saved.Version == unpublished.Version {
+	saved := lookup(false, true)
+	if !saved.AllowFast || !saved.SupportsFast || saved.SystemPrompt != prompt || saved.Version == unpublished.Version {
 		t.Fatalf("model settings were not saved: %+v", saved)
+	}
+	caps := saved.Capabilities
+	if caps == nil || strings.Join(caps.InputModalities, ",") != "text,image" || strings.Join(caps.OutputModalities, ",") != "text" ||
+		caps.ReasoningEfforts == nil || len(caps.ReasoningEfforts) != 0 || len(saved.ChatReasoningLevels) != 0 {
+		t.Fatalf("unexpected saved model capabilities: %+v", caps)
+	}
+	publish(saved, false, http.StatusOK, true) // A client omitting capabilities must not erase them.
+	if kept := lookup(false, true); kept.Version != saved.Version || kept.Capabilities == nil {
+		t.Fatalf("ordinary model save changed the declaration: %+v", kept)
 	}
 
 	calls := 0
@@ -187,6 +197,163 @@ func TestManagedModelPublishLifecycle(t *testing.T) {
 	if saved, err := model.GetChannelById(channel.Id, false); err != nil || saved.TestTime != 0 || saved.ResponseTime != 0 {
 		t.Fatalf("probe changed channel health metrics: %+v, %v", saved, err)
 	}
+}
+
+func TestManagedGeminiChatReasoning(t *testing.T) {
+	f := newNativeRelayFixture(t)
+	target := f.gemini
+	target.mapped = "gemini-3.1-pro-preview"
+	input, output := 0.0, 8.0
+	prices := model.TokenPrices{InputPrice: &input, OutputPrice: &output}
+	mapping := fmt.Sprintf(`{%q:%q}`, target.alias, target.mapped)
+	if err := f.db.Model(&target.channel).Updates(map[string]any{"config": `{"api_version":"v1beta"}`, "model_mapping": mapping, "priority": 20}).Error; err != nil {
+		t.Fatal(err)
+	}
+	f.setPrice(t, target, prices)
+	channel, err := model.GetChannelById(target.channel.Id, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := channel.ManagedModels()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Name != target.alias {
+			continue
+		}
+		if err := model.UpdateManagedModel(context.Background(), channel.Id, model.ManagedModelUpdate{
+			ManagedModelInput: model.ManagedModelInput{Name: target.alias, Upstream: target.mapped},
+			OriginalName:      entry.Name, Enabled: true, ExpectedVersion: entry.Version,
+			Capabilities: json.RawMessage(`{"input_modalities":["text","image"],"output_modalities":["text"],"reasoning_efforts":["high"],"translate_chat_reasoning":true}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		break
+	}
+
+	legacyURL, priority := "https://legacy.native.relay.test", int64(30)
+	legacy := model.Channel{Type: channeltype.Gemini, Group: f.user.Group, Models: target.alias, ModelMapping: &mapping,
+		Name: "legacy Gemini", Key: "fixture-legacy-key", BaseURL: &legacyURL, Priority: &priority, Config: `{"api_version":"v1beta"}`}
+	if err := legacy.Insert(); err != nil {
+		t.Fatal(err)
+	}
+
+	const request = `{"model":"` + nativeGeminiAlias + `","max_tokens":40,"messages":[{"role":"user","content":"hello"}]`
+	const charge = 16_000 // Ten output tokens, including two thinking tokens, at the usual output price.
+	for _, cached := range []bool{false, true} {
+		config.MemoryCacheEnabled = cached
+		if cached {
+			model.InitChannelCache()
+		}
+		for _, tc := range []struct {
+			name, field, host, level string
+			channelID                int
+		}{
+			{"high", `,"reasoning_effort":"high"`, "gemini.native.relay.test", "HIGH", target.channel.Id},
+			{"omitted", "", "legacy.native.relay.test", "", legacy.Id},
+			{"null", `,"reasoning_effort":null`, "legacy.native.relay.test", "", legacy.Id},
+		} {
+			t.Run(fmt.Sprintf("cached=%t/%s", cached, tc.name), func(t *testing.T) {
+				before := f.ledger(t, tc.channelID)
+				w := f.post(t, "/v1/chat/completions", request+tc.field+"}", "Authorization", "Bearer "+f.key(), 1, func(upstream *http.Request) (*http.Response, error) {
+					var body struct {
+						Generation struct {
+							MaxOutputTokens int
+							ThinkingConfig  *struct{ ThinkingLevel string }
+						} `json:"generation_config"`
+					}
+					if err := json.NewDecoder(upstream.Body).Decode(&body); err != nil {
+						t.Fatal(err)
+					}
+					level := ""
+					if body.Generation.ThinkingConfig != nil {
+						level = body.Generation.ThinkingConfig.ThinkingLevel
+					}
+					if upstream.URL.Host != tc.host || upstream.URL.Path != "/v1beta/models/"+target.mapped+":generateContent" ||
+						level != tc.level || (body.Generation.ThinkingConfig == nil) != (tc.level == "") || body.Generation.MaxOutputTokens != 40 {
+						t.Errorf("unexpected upstream request: %s, level=%q, generation=%+v", upstream.URL, level, body.Generation)
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+						Body: io.NopCloser(strings.NewReader(geminiJSON))}, nil
+				})
+				if w.Code != http.StatusOK {
+					t.Fatalf("HTTP %d: %s", w.Code, w.Body)
+				}
+				f.waitForSettlement(t, tc.channelID, before, charge, w)
+			})
+		}
+		for _, effort := range []string{"medium", "none"} {
+			before := f.ledger(t, target.channel.Id)
+			var drawsBefore, drawsAfter int64
+			if err := f.db.Model(&model.RelayCharge{}).Count(&drawsBefore).Error; err != nil {
+				t.Fatal(err)
+			}
+			w := f.post(t, "/v1/chat/completions", request+fmt.Sprintf(`,"reasoning_effort":%q}`, effort), "Authorization", "Bearer "+f.key(), 0, nil)
+			if err := f.db.Model(&model.RelayCharge{}).Count(&drawsAfter).Error; err != nil {
+				t.Fatal(err)
+			}
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"code":"reasoning_effort_unsupported"`) ||
+				drawsBefore != drawsAfter || f.ledger(t, target.channel.Id) != before {
+				t.Fatalf("cached=%t, %s: unsupported effort was not rejected before reservation: HTTP %d: %s", cached, effort, w.Code, w.Body)
+			}
+		}
+	}
+
+	// Route native traffic to the opted-in channel: its native request still keeps its own level.
+	if err := f.db.Model(&legacy).Update("priority", 15).Error; err != nil {
+		t.Fatal(err)
+	}
+	model.InitChannelCache()
+	before := f.ledger(t, target.channel.Id)
+	w := f.post(t, nativeGeminiPath, nativeGeminiInput+`,"generationConfig":{"maxOutputTokens":40,"thinkingConfig":{"thinkingLevel":"LOW"}}}`, geminiKeyHeader, f.key(), 1, func(upstream *http.Request) (*http.Response, error) {
+		var body struct {
+			GenerationConfig struct {
+				ThinkingConfig struct{ ThinkingLevel string }
+			}
+		}
+		if err := json.NewDecoder(upstream.Body).Decode(&body); err != nil || body.GenerationConfig.ThinkingConfig.ThinkingLevel != "LOW" {
+			t.Errorf("native thinking level was changed: %+v, %v", body, err)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+			Body: io.NopCloser(strings.NewReader(geminiJSON))}, nil
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("native Gemini returned HTTP %d: %s", w.Code, w.Body)
+	}
+	f.waitForSettlement(t, target.channel.Id, before, charge, w)
+
+	// After the translating channel fails, the higher-priority legacy converter
+	// must still be excluded. The OpenAI route can forward the literal effort.
+	var fallback model.Channel
+	if err := f.db.Where("name = ?", "incompatible").Take(&fallback).Error; err != nil {
+		t.Fatal(err)
+	}
+	f.setPrice(t, nativeRelayTarget{channel: fallback, mapped: target.alias}, prices)
+	config.RetryTimes = 1
+	before = f.ledger(t, fallback.Id)
+	w = f.post(t, "/v1/chat/completions", request+`,"reasoning_effort":"high"}`, "Authorization", "Bearer "+f.key(), 2, func(upstream *http.Request) (*http.Response, error) {
+		if upstream.URL.Host == "gemini.native.relay.test" {
+			if err := f.db.Model(&target.channel).Update("status", model.ChannelStatusManuallyDisabled).Error; err != nil {
+				t.Fatal(err)
+			}
+			model.InitChannelCache()
+			return nil, errors.New("fixture upstream unavailable")
+		}
+		var body struct {
+			ReasoningEffort string `json:"reasoning_effort"`
+		}
+		if err := json.NewDecoder(upstream.Body).Decode(&body); err != nil || upstream.URL.Host != "incompatible.native.relay.test" || body.ReasoningEffort != "high" {
+			t.Errorf("unexpected fallback: %s, effort=%q, error=%v", upstream.URL, body.ReasoningEffort, err)
+		}
+		reply := `{"choices":[{"message":{"role":"assistant","content":"answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":70,"completion_tokens":10,"total_tokens":80}}`
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+			Body: io.NopCloser(strings.NewReader(reply))}, nil
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("reasoning fallback returned HTTP %d: %s", w.Code, w.Body)
+	}
+	f.waitForSettlement(t, fallback.Id, before, charge, w)
 }
 
 func TestManagedModelSettingsIsolateAliases(t *testing.T) {

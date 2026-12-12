@@ -132,7 +132,8 @@ func writeManagedModelResult(c *gin.Context, err error) {
 	switch {
 	case err == nil:
 		c.JSON(http.StatusOK, gin.H{"success": true, "message": ""})
-	case errors.Is(err, model.ErrInvalidManagedModel), errors.Is(err, model.ErrManagedModelPriceRequired), errors.Is(err, model.ErrManagedModelFastUnsupported):
+	case errors.Is(err, model.ErrInvalidManagedModel), errors.Is(err, model.ErrInvalidModelCapabilities),
+		errors.Is(err, model.ErrManagedModelPriceRequired), errors.Is(err, model.ErrManagedModelFastUnsupported):
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
 	case errors.Is(err, model.ErrManagedModelConflict):
 		c.JSON(http.StatusConflict, gin.H{"success": false, "message": err.Error()})

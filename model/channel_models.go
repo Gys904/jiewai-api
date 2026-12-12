@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"unicode"
@@ -45,6 +46,8 @@ type ManagedModel struct {
 	Priced       bool   `json:"priced"`
 	SupportsFast bool   `json:"supports_fast"`
 	ModelSettings
+	Capabilities        *ModelCapabilities `json:"capabilities,omitempty"`
+	ChatReasoningLevels []string           `json:"chat_reasoning_levels,omitempty"`
 }
 
 type ManagedModelInput struct {
@@ -54,18 +57,20 @@ type ManagedModelInput struct {
 
 type ManagedModelUpdate struct {
 	ManagedModelInput
-	OriginalName    string  `json:"original_name"`
-	Enabled         bool    `json:"enabled"`
-	ExpectedVersion string  `json:"expected_version"`
-	AllowFast       *bool   `json:"allow_fast"`
-	SystemPrompt    *string `json:"system_prompt"`
+	OriginalName    string          `json:"original_name"`
+	Enabled         bool            `json:"enabled"`
+	ExpectedVersion string          `json:"expected_version"`
+	AllowFast       *bool           `json:"allow_fast"`
+	SystemPrompt    *string         `json:"system_prompt"`
+	Capabilities    json.RawMessage `json:"capabilities,omitempty"` // nil preserves; JSON null clears
 }
 
 type channelModelState struct {
-	active   []string
-	mapping  map[string]string
-	drafts   map[string]string
-	settings map[string]ModelSettings
+	channelType int
+	active      []string
+	mapping     map[string]string
+	drafts      map[string]string
+	settings    map[string]storedModelSettings
 }
 
 func (channel *Channel) legacyModelSettings(config ChannelConfig) ModelSettings {
@@ -76,8 +81,8 @@ func (channel *Channel) legacyModelSettings(config ChannelConfig) ModelSettings 
 	return settings
 }
 
-func (channel *Channel) readModelSettings() (map[string]ModelSettings, error) {
-	settings := make(map[string]ModelSettings)
+func (channel *Channel) readModelSettings() (map[string]storedModelSettings, error) {
+	settings := make(map[string]storedModelSettings)
 	if channel.ModelSettingsJSON != "" {
 		if err := json.Unmarshal([]byte(channel.ModelSettingsJSON), &settings); err != nil || settings == nil {
 			return nil, errors.New("invalid stored model settings")
@@ -98,7 +103,7 @@ func (channel *Channel) GetModelSettings(name string, config ChannelConfig) Mode
 		logger.SysError(fmt.Sprintf("invalid stored model settings for channel %d", channel.Id))
 		return ModelSettings{}
 	}
-	settings := values[name]
+	settings := values[name].ModelSettings
 	settings.AllowFast = settings.AllowFast && channeltype.SupportsFastPricing(channel.Type)
 	return settings
 }
@@ -109,7 +114,10 @@ func (channel *Channel) readManagedModels() (channelModelState, error) {
 		return channelModelState{}, err
 	}
 	state := channelModelState{
-		active: splitChannelModels(channel.Models), mapping: channel.GetModelMapping(), settings: settings,
+		channelType: channel.Type,
+		active:      splitChannelModels(channel.Models),
+		mapping:     channel.GetModelMapping(),
+		settings:    settings,
 	}
 	if channel.DraftModels != "" {
 		if err := json.Unmarshal([]byte(channel.DraftModels), &state.drafts); err != nil {
@@ -130,7 +138,7 @@ func (channel *Channel) readManagedModels() (channelModelState, error) {
 		defaults := channel.legacyModelSettings(config)
 		if defaults != (ModelSettings{}) {
 			for name := range state.entries() {
-				state.settings[name] = defaults
+				state.settings[name] = storedModelSettings{ModelSettings: defaults}
 			}
 		}
 	}
@@ -152,7 +160,9 @@ func (state channelModelState) entries() map[string]ManagedModel {
 		entries[name] = ManagedModel{Name: name, Upstream: upstream, Enabled: true}
 	}
 	for name, entry := range entries {
-		entry.ModelSettings = state.settings[name]
+		settings := state.settings[name]
+		entry.ModelSettings = settings.ModelSettings
+		entry.Capabilities = settings.Capabilities.forTarget(state.channelType, entry.Upstream)
 		entries[name] = entry
 	}
 	return entries
@@ -169,6 +179,7 @@ func (channel *Channel) ManagedModels() ([]ManagedModel, error) {
 	for _, entry := range entries {
 		entry.ChannelID = channel.Id
 		entry.SupportsFast = channeltype.SupportsFastPricing(channel.Type)
+		entry.ChatReasoningLevels = channel.verifiedChatReasoningLevels(entry.Upstream)
 		entry.Version = channel.managedModelVersion(entry)
 		models = append(models, entry)
 	}
@@ -179,6 +190,10 @@ func (channel *Channel) ManagedModels() ([]ManagedModel, error) {
 func (channel *Channel) managedModelVersion(entry ManagedModel) string {
 	value := fmt.Sprintf("%d/%d/%t/%q/%q/%t/%q", channel.Id, channel.Type, entry.Enabled, entry.Name, entry.Upstream,
 		entry.AllowFast, entry.SystemPrompt)
+	if entry.Capabilities != nil {
+		encoded, _ := json.Marshal(entry.Capabilities)
+		value += "/" + string(encoded)
+	}
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(value)))
 }
 
@@ -221,6 +236,7 @@ func ImportManagedModels(ctx context.Context, channelID int, inputs []ManagedMod
 				return ErrInvalidManagedModel
 			}
 			state.drafts[name] = upstream
+			state.clearCapabilities(name) // A legacy allowlist edit may have left orphaned settings.
 			entries[name] = ManagedModel{Name: name, Upstream: upstream}
 		}
 		return nil
@@ -237,7 +253,8 @@ func UpdateManagedModel(ctx context.Context, channelID int, update ManagedModelU
 		if err != nil {
 			return err
 		}
-		next := ManagedModel{Name: update.Name, Upstream: update.Upstream, Enabled: update.Enabled, ModelSettings: current.ModelSettings}
+		next := current
+		next.Name, next.Upstream, next.Enabled = update.Name, update.Upstream, update.Enabled
 		if update.AllowFast != nil {
 			if *update.AllowFast && !channeltype.SupportsFastPricing(channel.Type) {
 				return ErrManagedModelFastUnsupported
@@ -254,7 +271,20 @@ func UpdateManagedModel(ctx context.Context, channelID int, update ManagedModelU
 		if next.Upstream != current.Upstream {
 			next.Upstream = strings.TrimSpace(next.Upstream)
 		}
-		if next == current {
+		retargeting := next.Upstream != current.Upstream
+		if update.Capabilities != nil {
+			next.Capabilities, err = parseModelCapabilities(update.Capabilities, channel, next.Upstream)
+			if err != nil {
+				return err
+			}
+		} else if retargeting {
+			next.Capabilities = nil
+		}
+		if reflect.DeepEqual(next, current) {
+			if update.Capabilities != nil && next.Capabilities == nil {
+				// A clear must also remove an old declaration hidden by a stale binding.
+				state.clearCapabilities(current.Name)
+			}
 			return nil
 		}
 
@@ -262,7 +292,6 @@ func UpdateManagedModel(ctx context.Context, channelID int, update ManagedModelU
 		if (enabling || next.Name != current.Name) && !validManagedModelAlias(next.Name) {
 			return ErrInvalidManagedModel
 		}
-		retargeting := next.Upstream != current.Upstream
 		if retargeting && !validManagedModelName(next.Upstream, maxManagedModelUpstream) {
 			return ErrInvalidManagedModel
 		}
@@ -297,12 +326,37 @@ func DeleteManagedModel(ctx context.Context, channelID int, name, expectedVersio
 	})
 }
 
+func (state *channelModelState) clearCapabilities(name string) {
+	settings := state.settings[name]
+	if settings.Capabilities == nil {
+		return
+	}
+	settings.Capabilities = nil
+	if settings.ModelSettings == (ModelSettings{}) {
+		delete(state.settings, name)
+	} else {
+		state.settings[name] = settings
+	}
+}
+
 func (state *channelModelState) replace(current, next ManagedModel) {
 	delete(state.mapping, current.Name)
 	delete(state.drafts, current.Name)
 	delete(state.settings, current.Name)
-	if next.Name != "" && next.ModelSettings != (ModelSettings{}) {
-		state.settings[next.Name] = next.ModelSettings
+	if next.Name != "" {
+		settings := storedModelSettings{ModelSettings: next.ModelSettings}
+		if next.Capabilities != nil {
+			settings.Capabilities = &boundModelCapabilities{
+				ModelCapabilities: *next.Capabilities,
+				ChannelType:       state.channelType,
+				Upstream:          next.Upstream,
+			}
+		}
+		if settings != (storedModelSettings{}) {
+			state.settings[next.Name] = settings
+		} else {
+			state.clearCapabilities(next.Name)
+		}
 	}
 	if current.Enabled {
 		for i, name := range state.active {
@@ -356,7 +410,7 @@ func writeManagedModels(ctx context.Context, channelID int, change func(*gorm.DB
 	var channel Channel
 	var routingChanged bool
 	if err := channelWriteTransaction(DB.WithContext(ctx), func(tx *gorm.DB) error {
-		if err := lockChannels(tx).Select("id", "type", "status", "group", "priority", "models", "model_mapping", "draft_models", "model_settings", "config", "system_prompt").
+		if err := lockChannels(tx).Select("id", "type", "status", "group", "priority", "models", "model_mapping", "draft_models", "model_settings", "config", "other", "system_prompt").
 			Take(&channel, "id = ?", channelID).Error; err != nil {
 			return err
 		}

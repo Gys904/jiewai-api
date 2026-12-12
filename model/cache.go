@@ -143,7 +143,7 @@ func SyncChannelCache(frequency int) {
 	}
 }
 
-func CacheGetRandomSatisfiedChannel(group, model string, mode int, ignoreFirstPriority bool) (*Channel, error) {
+func CacheGetRandomSatisfiedChannel(group, model string, mode int, ignoreFirstPriority bool, reasoning *ChatReasoningRequest) (*Channel, error) {
 	var channels []*Channel
 	if config.MemoryCacheEnabled {
 		channelSyncLock.RLock()
@@ -176,6 +176,10 @@ func CacheGetRandomSatisfiedChannel(group, model string, mode int, ignoreFirstPr
 	// Let the relay report missing prices if no compatible channel is priced.
 	if len(priced) > 0 {
 		channels = priced
+	}
+	channels, err := reasoning.filterChannels(channels, model)
+	if err != nil {
+		return nil, err
 	}
 	endIdx := len(channels)
 	// choose by priority

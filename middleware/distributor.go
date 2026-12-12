@@ -1,6 +1,8 @@
 package middleware
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -8,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"jiewai-api/common/ctxkey"
+	"jiewai-api/common/helper"
 	"jiewai-api/common/logger"
 	"jiewai-api/model"
 	"jiewai-api/relay/channeltype"
@@ -15,7 +18,8 @@ import (
 )
 
 type ModelRequest struct {
-	Model string `json:"model" form:"model"`
+	Model           string          `json:"model" form:"model"`
+	ReasoningEffort json.RawMessage `json:"reasoning_effort" form:"-"`
 }
 
 func Distribute() func(c *gin.Context) {
@@ -67,20 +71,49 @@ func Distribute() func(c *gin.Context) {
 			}
 		} else {
 			var err error
-			channel, err = model.CacheGetRandomSatisfiedChannel(userGroup, requestModel, mode, false)
+			channel, err = model.CacheGetRandomSatisfiedChannel(userGroup, requestModel, mode, false, RequestedChatReasoning(c))
+			if errors.Is(err, model.ErrChatReasoningUnsupported) {
+				abortUnsupportedChatReasoning(c)
+				return
+			}
 			if err != nil {
 				message := fmt.Sprintf("当前分组 %s 下对于模型 %s 无可用渠道", userGroup, requestModel)
 				abortWithMessage(c, http.StatusServiceUnavailable, message)
 				return
 			}
 		}
+		if err := SetupContextForSelectedChannel(c, channel, requestModel); err != nil {
+			abortUnsupportedChatReasoning(c)
+			return
+		}
 		logger.Debugf(ctx, "user id %d, user group: %s, request model: %s, using channel #%d", userId, userGroup, requestModel, channel.Id)
-		SetupContextForSelectedChannel(c, channel, requestModel)
 		c.Next()
 	}
 }
 
-func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, modelName string) {
+func RequestedChatReasoning(c *gin.Context) *model.ChatReasoningRequest {
+	value, _ := c.Get(ctxkey.ChatReasoning)
+	reasoning, _ := value.(*model.ChatReasoningRequest)
+	return reasoning
+}
+
+func abortUnsupportedChatReasoning(c *gin.Context) {
+	message := model.ErrChatReasoningUnsupported.Error()
+	c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{
+		"message": helper.MessageWithRequestId(message, c.GetString(helper.RequestIdKey)),
+		"type":    "jiewai_api_error",
+		"code":    "reasoning_effort_unsupported",
+		"param":   "reasoning_effort",
+	}})
+	logger.Error(c.Request.Context(), message)
+}
+
+func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, modelName string) error {
+	level, err := RequestedChatReasoning(c).GeminiLevelForChannel(channel, modelName)
+	if err != nil {
+		return err
+	}
+	c.Set(ctxkey.GeminiChatThinkingLevel, level)
 	c.Set(ctxkey.Channel, channel.Type)
 	c.Set(ctxkey.ChannelId, channel.Id)
 	c.Set(ctxkey.ChannelName, channel.Name)
@@ -118,4 +151,5 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 		}
 	}
 	c.Set(ctxkey.Config, cfg)
+	return nil
 }

@@ -12,6 +12,16 @@ export interface ManagedModelInput {
   upstream: string
 }
 
+export type ModelModality = 'text' | 'image' | 'audio'
+export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
+export interface ModelCapabilities {
+  input_modalities: ModelModality[] | null
+  output_modalities: ModelModality[] | null
+  reasoning_efforts: ReasoningEffort[] | null
+  translate_chat_reasoning?: boolean
+}
+
 export interface ManagedModel extends ManagedModelInput {
   channel_id: number
   enabled: boolean
@@ -20,6 +30,8 @@ export interface ManagedModel extends ManagedModelInput {
   supports_fast: boolean
   allow_fast: boolean
   system_prompt: string
+  capabilities?: ModelCapabilities
+  chat_reasoning_levels?: ReasoningEffort[]
 }
 
 export interface ModelGroup {
@@ -35,12 +47,13 @@ interface ModelManagement {
   groups: ModelGroup[]
 }
 
-interface ManagedModelUpdate extends ManagedModelInput {
+export interface ManagedModelUpdate extends ManagedModelInput {
   original_name: string
   enabled: boolean
   expected_version: string
   allow_fast?: boolean
   system_prompt?: string
+  capabilities?: ModelCapabilities | null
 }
 
 interface ModelTestResult {

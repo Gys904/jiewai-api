@@ -76,6 +76,7 @@ export interface Token {
   unlimited_quota: boolean
   spent_amount: string
   models: string | null
+  model_group_ids?: number[]
   subnet: string | null
 }
 

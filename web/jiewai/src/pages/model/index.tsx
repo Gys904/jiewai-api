@@ -5,7 +5,10 @@ import { useTranslation } from 'react-i18next'
 import { useLocation, useNavigate } from 'react-router'
 import { CHANNEL_STATUS } from '../../api/channel'
 import { ApiError } from '../../api/client'
-import { deleteManagedModel, getModelManagement, testManagedModel, updateManagedModel, type ManagedChannel, type ManagedModel } from '../../api/modelManagement'
+import {
+  deleteManagedModel, getModelManagement, testManagedModel, updateManagedModel,
+  type ManagedChannel, type ManagedModel, type ManagedModelUpdate, type ModelCapabilities, type ReasoningEffort,
+} from '../../api/modelManagement'
 import { getModelPrices, updateModelPrice, type ModelPrice, type ModelPriceUpdate } from '../../api/options'
 import { DataTable as Table, DataTablePagination } from '../../components/common/DataTable'
 import { TableLoading } from '../../components/common/LoadingState'
@@ -19,6 +22,7 @@ import { getProvider } from '../channel/providers'
 import { AdminConfirm } from '../user/AdminControls'
 import { parseRecordId } from '../user/adminFields'
 import { ADMIN_PAGE_SIZE } from '../user/useAdminList'
+import { ModelCapabilityFields, type ModelCapabilityDraft } from './ModelCapabilityFields'
 import { ModelGroupsDialog } from './ModelGroupsDialog'
 import { ModelImportDrawer } from './ModelImportDrawer'
 import { ModelPriceForm, ModelTokenPriceCells } from './ModelPricing'
@@ -38,13 +42,46 @@ function errorMessage(cause: unknown, fallback: string) {
   return cause instanceof Error && cause.message ? cause.message : fallback
 }
 
-type ModelChanges = Partial<Pick<ManagedModel, 'name' | 'upstream' | 'enabled' | 'allow_fast' | 'system_prompt'>>
+type ModelChanges = Partial<Omit<ManagedModelUpdate, 'original_name' | 'expected_version'>>
 
 function saveModel(row: ManagedModel, changes: ModelChanges) {
   return updateManagedModel(row.channel_id, {
     original_name: row.name, name: row.name, upstream: row.upstream, enabled: row.enabled,
     expected_version: row.version, ...changes,
   })
+}
+
+function translatableReasoning(reasoning: ModelCapabilityDraft['reasoning_efforts'], verified?: ReasoningEffort[]) {
+  return Array.isArray(reasoning) ? verified?.filter((effort) => reasoning.includes(effort)) ?? [] : []
+}
+
+function capabilityDraftFor(row: ManagedModel): ModelCapabilityDraft {
+  const capabilities = row.capabilities
+  const reasoning = capabilities?.reasoning_efforts ?? null
+  return {
+    input_modalities: capabilities?.input_modalities ?? null,
+    output_modalities: capabilities?.output_modalities ?? null,
+    reasoning_efforts: reasoning?.length === 0 ? 'not-adjustable' : reasoning,
+    // A stale opt-in is left alone unless the user changes capabilities.
+    translate_chat_reasoning: capabilities?.translate_chat_reasoning === true
+      && translatableReasoning(reasoning, row.chat_reasoning_levels).length > 0,
+  }
+}
+
+function sameCapabilityValues(left: string[] | string | null, right: string[] | string | null) {
+  return Array.isArray(left) && Array.isArray(right)
+    ? left.length === right.length && left.every((value) => right.includes(value))
+    : left === right
+}
+
+function capabilityUpdate(draft: ModelCapabilityDraft, saved: ModelCapabilityDraft): ModelCapabilities | null | undefined {
+  const { input_modalities, output_modalities, reasoning_efforts, translate_chat_reasoning } = draft
+  if (sameCapabilityValues(input_modalities, saved.input_modalities)
+    && sameCapabilityValues(output_modalities, saved.output_modalities)
+    && sameCapabilityValues(reasoning_efforts, saved.reasoning_efforts)
+    && translate_chat_reasoning === saved.translate_chat_reasoning) return undefined
+  if (input_modalities === null && output_modalities === null && reasoning_efforts === null && !translate_chat_reasoning) return null
+  return { ...draft, reasoning_efforts: reasoning_efforts === 'not-adjustable' ? [] : reasoning_efforts }
 }
 
 function ModelSettingsForm({ formId, row, models, pending, onClose, onSave }: {
@@ -60,15 +97,33 @@ function ModelSettingsForm({ formId, row, models, pending, onClose, onSave }: {
   const [upstream, setUpstream] = useState(row.upstream)
   const [allowFast, setAllowFast] = useState(row.allow_fast)
   const [systemPrompt, setSystemPrompt] = useState(row.system_prompt)
+  const [capabilities, setCapabilities] = useState(() => capabilityDraftFor(row))
+  const retargeting = upstream !== row.upstream && upstream.trim() !== row.upstream
+  const translatableChatLevels = translatableReasoning(capabilities.reasoning_efforts, row.chat_reasoning_levels)
+
+  function changeCapabilities(draft: ModelCapabilityDraft) {
+    setCapabilities({
+      ...draft,
+      translate_chat_reasoning: draft.translate_chat_reasoning
+        && translatableReasoning(draft.reasoning_efforts, row.chat_reasoning_levels).length > 0,
+    })
+  }
 
   function submit(event: SyntheticEvent<HTMLFormElement>) {
     event.preventDefault()
     if (pending) return
     try {
       const input = readManagedModelInput(t, upstream, alias, row)
+      const sameUpstream = input.upstream === row.upstream
       const fastChanged = row.supports_fast && allowFast !== row.allow_fast
       const promptChanged = systemPrompt !== row.system_prompt
-      if (input.name === row.name && input.upstream === row.upstream && !fastChanged && !promptChanged) {
+      const reasoning = capabilities.reasoning_efforts
+      if (sameUpstream && Array.isArray(reasoning) && reasoning.length === 0) {
+        throw new Error(t('请至少选择一个推理档位。'))
+      }
+      // A retarget clears capabilities on the server; a rename alone retains them.
+      const update = sameUpstream ? capabilityUpdate(capabilities, capabilityDraftFor(row)) : undefined
+      if (input.name === row.name && sameUpstream && !fastChanged && !promptChanged && update === undefined) {
         onClose()
         return
       }
@@ -79,6 +134,7 @@ function ModelSettingsForm({ formId, row, models, pending, onClose, onSave }: {
         ...input,
         allow_fast: fastChanged ? allowFast : undefined,
         system_prompt: promptChanged ? systemPrompt : undefined,
+        ...(update === undefined ? {} : { capabilities: update }),
       })
     } catch (cause) {
       toast.danger(errorMessage(cause, t('请求参数无效。')))
@@ -110,6 +166,10 @@ function ModelSettingsForm({ formId, row, models, pending, onClose, onSave }: {
         <TextArea fullWidth rows={4} />
         <Description>{t('填写后用于此模型的对话请求，留空保留客户端的系统提示词。')}</Description>
       </TextField>
+      <ModelCapabilityFields
+        value={capabilities} onChange={changeCapabilities} pending={pending} retargeting={retargeting}
+        verifiedChatLevels={row.chat_reasoning_levels} translatableChatLevels={translatableChatLevels}
+      />
     </Form>
   )
 }

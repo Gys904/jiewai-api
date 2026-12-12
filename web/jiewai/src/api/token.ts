@@ -1,15 +1,25 @@
 import type { Token } from '../types/api'
 import { request } from './client'
 
-/** 创建和更新时后端只认这些字段，其余会被忽略。 */
-export interface TokenInput {
-  id?: number
+interface TokenInput {
   name: string
   expired_time: number
   remaining_amount?: string
   unlimited_quota?: boolean
-  models: string | null
   subnet: string | null
+}
+
+export type TokenModelAuthorization =
+  | { model_scope: 'all'; models?: never; model_group_ids?: never; expected_models?: never }
+  | { model_scope: 'groups'; model_group_ids: number[]; expected_models: string[]; models?: never }
+  | { model_scope: 'models'; models: string; model_group_ids?: never; expected_models?: never }
+
+/** Omit model fields on edit to preserve the stored whitelist. */
+type UnchangedModelAuthorization = { [Field in keyof TokenModelAuthorization]?: never }
+
+export interface TokenModelOptions {
+  models: string[]
+  groups: { id: number; name: string; model_names: string[] }[]
 }
 
 export interface TokenOrder {
@@ -33,13 +43,21 @@ export const searchTokens = (keyword: string, order?: TokenOrder, signal?: Abort
 export const getToken = (id: number, signal?: AbortSignal) =>
   request<Token>(`/api/token/${id}`, { signal })
 
-export const getAvailableModels = (signal?: AbortSignal) =>
-  request<string[] | null>('/api/user/available_models', { signal })
+export async function getTokenModelOptions(signal?: AbortSignal): Promise<TokenModelOptions> {
+  const options = await request<TokenModelOptions>('/api/token/model-options', { signal })
+  if (!Array.isArray(options?.models) || !options.models.every((name) => typeof name === 'string')
+    || !Array.isArray(options.groups) || !options.groups.every((group) => Number.isSafeInteger(group?.id)
+      && typeof group.name === 'string' && Array.isArray(group.model_names)
+      && group.model_names.every((name) => typeof name === 'string'))) {
+    throw new Error('无法加载模型选项。')
+  }
+  return options
+}
 
-export const createToken = (input: TokenInput) =>
+export const createToken = (input: TokenInput & TokenModelAuthorization) =>
   request<Token>('/api/token/', { method: 'POST', body: input })
 
-export const updateToken = (input: TokenInput & { id: number }) =>
+export const updateToken = (input: TokenInput & { id: number } & (TokenModelAuthorization | UnchangedModelAuthorization)) =>
   request<Token>('/api/token/', { method: 'PUT', body: input })
 
 /** 只改状态：后端在 status_only 存在时只更新 status。 */

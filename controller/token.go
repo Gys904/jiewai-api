@@ -92,29 +92,33 @@ func GetToken(c *gin.Context) {
 
 type tokenWriteRequest struct {
 	model.Token
-	RemainingAmount optionalAmount  `json:"remaining_amount"`
-	UnlimitedQuota  *bool           `json:"unlimited_quota"`
-	RemainQuota     json.RawMessage `json:"remain_quota"`
-	UsedQuota       json.RawMessage `json:"used_quota"`
+	RemainingAmount optionalAmount                    `json:"remaining_amount"`
+	UnlimitedQuota  *bool                             `json:"unlimited_quota"`
+	RemainQuota     json.RawMessage                   `json:"remain_quota"`
+	UsedQuota       json.RawMessage                   `json:"used_quota"`
+	ModelScope      optionalTokenScopeField[string]   `json:"model_scope"`
+	Models          optionalTokenScopeField[*string]  `json:"models"`
+	ModelGroupIDs   optionalTokenScopeField[[]int]    `json:"model_group_ids"`
+	ExpectedModels  optionalTokenScopeField[[]string] `json:"expected_models"`
 }
 
-func validateToken(token tokenWriteRequest) error {
+func validateToken(token tokenWriteRequest) (tokenModelScopeEdit, error) {
 	if token.RemainQuota != nil || token.UsedQuota != nil {
-		return fmt.Errorf("请使用 remaining_amount 设置令牌剩余金额")
+		return tokenModelScopeEdit{}, fmt.Errorf("请使用 remaining_amount 设置令牌剩余金额")
 	}
 	if token.RemainingAmount.value != nil && *token.RemainingAmount.value < 0 {
-		return fmt.Errorf("令牌剩余金额不能为负数")
+		return tokenModelScopeEdit{}, fmt.Errorf("令牌剩余金额不能为负数")
 	}
 	if len(token.Name) > 30 {
-		return fmt.Errorf("令牌名称过长")
+		return tokenModelScopeEdit{}, fmt.Errorf("令牌名称过长")
 	}
 	if token.Subnet != nil && *token.Subnet != "" {
 		err := network.IsValidSubnets(*token.Subnet)
 		if err != nil {
-			return fmt.Errorf("无效的网段：%s", err.Error())
+			return tokenModelScopeEdit{}, fmt.Errorf("无效的网段：%s", err.Error())
 		}
 	}
-	return nil
+	return token.parseModelScope()
 }
 
 func AddToken(c *gin.Context) {
@@ -126,7 +130,8 @@ func AddToken(c *gin.Context) {
 		})
 		return
 	}
-	if err := validateToken(token); err != nil {
+	scope, err := validateToken(token)
+	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": fmt.Sprintf("参数错误：%s", err.Error()),
@@ -151,8 +156,11 @@ func AddToken(c *gin.Context) {
 		ExpiredTime:     token.ExpiredTime,
 		RemainingAmount: remaining,
 		UnlimitedQuota:  unlimited,
-		Models:          token.Models,
 		Subnet:          token.Subnet,
+	}
+	if _, err := scope.apply(c.Request.Context(), &cleanToken); err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error()})
+		return
 	}
 	if err := cleanToken.Insert(); err != nil {
 		c.JSON(http.StatusOK, gin.H{
@@ -198,7 +206,8 @@ func UpdateToken(c *gin.Context) {
 		})
 		return
 	}
-	if err := validateToken(token); err != nil {
+	scope, err := validateToken(token)
+	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": fmt.Sprintf("参数错误：%s", err.Error()),
@@ -233,11 +242,19 @@ func UpdateToken(c *gin.Context) {
 		cleanToken.Status = token.Status
 		err = cleanToken.SelectUpdate()
 	} else {
+		scopeChanged, scopeErr := scope.apply(c.Request.Context(), cleanToken)
+		if scopeErr != nil {
+			c.JSON(http.StatusOK, gin.H{"success": false, "message": scopeErr.Error()})
+			return
+		}
 		cleanToken.Name = token.Name
 		cleanToken.ExpiredTime = token.ExpiredTime
-		cleanToken.Models = token.Models
 		cleanToken.Subnet = token.Subnet
-		err = cleanToken.Update(token.RemainingAmount.value, token.UnlimitedQuota)
+		update := cleanToken.Update
+		if scopeChanged {
+			update = cleanToken.UpdateWithModelScope
+		}
+		err = update(token.RemainingAmount.value, token.UnlimitedQuota)
 	}
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
