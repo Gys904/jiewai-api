@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 	"unicode/utf8"
@@ -58,10 +59,15 @@ func RelayTextHelper(c *gin.Context) (relayErr *model.ErrorWithStatusCode) {
 		textRequest, err = getAndValidateTextRequest(c, meta.Mode)
 	}
 	if err != nil {
-		logger.Errorf(ctx, "getAndValidateTextRequest failed: %s", err.Error())
+		if !meta.WebChat {
+			logger.Errorf(ctx, "getAndValidateTextRequest failed: %s", err.Error())
+		}
 		return openai.ErrorWrapper(err, "invalid_text_request", http.StatusBadRequest)
 	}
 	meta.IsStream = textRequest.Stream
+	if meta.WebChat && (!meta.IsStream || meta.Mode != relaymode.ChatCompletions) {
+		return openai.ErrorWrapper(fmt.Errorf("web chat requires a streaming text request"), "invalid_text_request", http.StatusBadRequest)
+	}
 
 	selectedModel := meta.OriginModelName
 	meta.OriginModelName = textRequest.Model
@@ -89,7 +95,15 @@ func RelayTextHelper(c *gin.Context) (relayErr *model.ErrorWithStatusCode) {
 		// With no requested model, moderation routing and the upstream body use different defaults.
 		priceModel, _ = dbmodel.ResolveMappedModelName(selectedModel, meta.ModelMapping)
 	}
-	units, _ := dbmodel.GetModelPriceRates(priceModel, meta.ChannelType)
+	var units dbmodel.ModelPriceRates
+	if meta.WebChat {
+		units, err = dbmodel.GetWebChatModelPriceRates(ctx, priceModel, meta.ChannelType)
+		if err != nil {
+			return modelPriceError(err)
+		}
+	} else {
+		units, _ = dbmodel.GetModelPriceRates(priceModel, meta.ChannelType)
+	}
 	price, err := newTextPrice(meta, priceModel, units)
 	if err != nil {
 		return modelPriceError(err)
@@ -161,6 +175,9 @@ func RelayTextHelper(c *gin.Context) (relayErr *model.ErrorWithStatusCode) {
 	}
 	resp, err := adaptor.DoRequest(c, meta, requestBody)
 	if err != nil {
+		if meta.WebChat {
+			return openai.ErrorWrapper(fmt.Errorf("upstream request failed"), "do_request_failed", http.StatusBadGateway)
+		}
 		if native {
 			logger.Errorf(ctx, "DoRequest failed: %s", render.RedactNativeCredentials(c, err.Error()))
 			return openai.ErrorWrapper(fmt.Errorf("upstream request failed"), "do_request_failed", http.StatusBadGateway)
@@ -168,14 +185,24 @@ func RelayTextHelper(c *gin.Context) (relayErr *model.ErrorWithStatusCode) {
 		logger.Errorf(ctx, "DoRequest failed: %s", err.Error())
 		return openai.ErrorWrapper(err, "do_request_failed", http.StatusInternalServerError)
 	}
-	if isErrorHappened(meta, resp) {
+	if meta.WebChat {
+		contentType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		if resp.StatusCode != http.StatusOK || contentType != "text/event-stream" {
+			// An upstream error body can repeat the user's prompt or credentials.
+			_ = resp.Body.Close()
+			status := http.StatusBadGateway
+			if resp.StatusCode == http.StatusTooManyRequests {
+				status = http.StatusTooManyRequests
+			}
+			return openai.ErrorWrapper(fmt.Errorf("upstream did not return a chat stream"), "bad_response_status_code", status)
+		}
+	} else if isErrorHappened(meta, resp) {
 		return RelayErrorHandler(resp)
 	}
 
-	// do response
 	usage, respErr := adaptor.DoResponse(c, resp, meta)
 	if respErr != nil {
-		if !native {
+		if !native && !meta.WebChat {
 			logger.Errorf(ctx, "relay response failed: %+v", respErr)
 		}
 		return respErr
@@ -183,13 +210,23 @@ func RelayTextHelper(c *gin.Context) (relayErr *model.ErrorWithStatusCode) {
 	if usage == nil {
 		return openai.ErrorWrapper(fmt.Errorf("missing response usage"), "missing_response_usage", http.StatusBadGateway)
 	}
-	if (native || price.requestRate != nil || meta.OutboundFast) && ctx.Err() != nil {
+	if !meta.WebChat && (native || price.requestRate != nil || meta.OutboundFast) && ctx.Err() != nil {
 		return nil // Release the hold through the deferred refund.
 	}
 	if capture := dbmodel.RelayLogFromContext(ctx); capture != nil && usage.RequestIncomplete {
 		capture.Attempt.Outcome = "incomplete"
 	}
 	settleTextCharge(ctx, usage, meta, price, reservation, systemPromptReset)
+	if meta.WebChat {
+		if usage.RequestIncomplete {
+			return openai.ErrorWrapper(fmt.Errorf("upstream chat stream was incomplete"), "stream_interrupted", http.StatusBadGateway)
+		}
+		// The browser can close immediately after DONE. Record the billing
+		// decision before acknowledging completion of the stream.
+		if ctx.Err() == nil {
+			render.Done(c)
+		}
+	}
 	return nil
 }
 
@@ -272,15 +309,21 @@ func getRequestBody(c *gin.Context, meta *meta.Meta, textRequest *model.GeneralO
 	var requestBody io.Reader
 	convertedRequest, err := adaptor.ConvertRequest(c, meta.Mode, textRequest)
 	if err != nil {
-		logger.Debugf(c.Request.Context(), "converted request failed: %s\n", err.Error())
+		if !meta.WebChat {
+			logger.Debugf(c.Request.Context(), "converted request failed: %s\n", err.Error())
+		}
 		return nil, err
 	}
 	jsonData, err := json.Marshal(convertedRequest)
 	if err != nil {
-		logger.Debugf(c.Request.Context(), "converted request json_marshal_failed: %s\n", err.Error())
+		if !meta.WebChat {
+			logger.Debugf(c.Request.Context(), "converted request json_marshal_failed: %s\n", err.Error())
+		}
 		return nil, err
 	}
-	logger.Debugf(c.Request.Context(), "converted request: \n%s", string(jsonData))
+	if !meta.WebChat {
+		logger.Debugf(c.Request.Context(), "converted request: \n%s", string(jsonData))
+	}
 	requestBody = bytes.NewBuffer(jsonData)
 	return requestBody, nil
 }

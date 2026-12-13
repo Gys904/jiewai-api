@@ -22,6 +22,10 @@ func RelayLog() gin.HandlerFunc {
 		capture := &model.RelayLogCapture{}
 		capture.Protocol = relayProtocol(mode)
 		capture.Endpoint = c.FullPath()
+		if c.GetBool(ctxkey.WebChat) {
+			capture.UserId = c.GetInt(ctxkey.Id)
+			capture.Source = model.WebChatLogSource
+		}
 		if mode == relaymode.GeminiGenerateContent {
 			_, capture.IsStream, _ = relaymode.ParseGeminiPath(c.Request.URL.Path)
 			capture.Endpoint = relaymode.GeminiModelsPath + "/{model}:generateContent"

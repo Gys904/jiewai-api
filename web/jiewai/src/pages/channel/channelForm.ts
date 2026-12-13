@@ -41,41 +41,35 @@ function readObject(value: string): Record<string, unknown> {
 }
 
 export function readChannelConfig(value = '') {
+  const text = value.trim()
   try {
-    return { values: value.trim() && value.trim() !== 'null' ? readObject(value) : {}, invalid: false }
+    return { values: text ? readObject(text) : {}, invalid: false }
   } catch {
     return { values: {}, invalid: true }
   }
 }
 
 type ChannelConfig = ReturnType<typeof readChannelConfig>
-type ChannelSettingsInput = Omit<ChannelInput, 'models' | 'model_mapping'>
 
-const PROVIDER_CONFIG_FIELDS = new Set([
-  'api_version', 'library_id', 'plugin', 'user_id', 'allow_fast',
+const PROVIDER_CONFIG_FIELDS = [
+  'api_version', 'library_id', 'plugin', 'user_id',
   'region', 'ak', 'sk', 'vertex_ai_project_id', 'vertex_ai_adc',
-])
+]
 
 function readConfigField(config: ChannelConfig['values'], field: string) {
-  // Go 的 JSON 解码器也接受字段名大小写不同的旧配置。
-  const key = Object.keys(config).findLast((name) => name.toLowerCase() === field)
-  const value = key === undefined ? undefined : config[key]
+  const value = config[field]
   return typeof value === 'string' ? value : ''
 }
 
 function setConfigField(config: ChannelConfig['values'], field: string, value: string) {
-  for (const key of Object.keys(config)) {
-    if (key.toLowerCase() === field) delete config[key]
-  }
   if (value) config[field] = value
+  else delete config[field]
 }
 
 export function createChannelDraft(original: ChannelDetail | undefined, config: ChannelConfig): ChannelDraft {
   const type = original?.type ?? OPENAI_CHANNEL
   const { credentials, config: field } = getProvider(type)
-  const providerValue = field
-    ? readConfigField(config.values, field.name) || (field.legacyOther ? original?.other : '') || ''
-    : ''
+  const providerValue = field ? readConfigField(config.values, field.name) : ''
 
   return {
     type,
@@ -132,22 +126,19 @@ export function buildChannelSubmission(
   initial: ChannelDraft,
   storedConfig: ChannelConfig,
   original?: ChannelDetail,
-): { input: ChannelSettingsInput & { id: number }; mode: 'edit' } | { input: ChannelSettingsInput & { key: string }; mode: 'add' } {
+): { input: ChannelInput & { id: number }; mode: 'edit' } | { input: ChannelInput & { key: string }; mode: 'add' } {
   if (draft.type === null) throw new Error(t('请选择服务商。'))
   const provider = getProvider(draft.type)
   const isNewType = !original || draft.type !== original.type
   const config = original ? { ...storedConfig.values } : {}
   let configChanged = isNewType
-  const input: ChannelSettingsInput = {}
+  const input: ChannelInput = {}
   let key = ''
 
   if (isNewType) {
     input.type = draft.type
-    if (original?.other) input.other = ''
-    // 切换类型时移除旧服务商的配置和凭据，保留其他自定义字段。
-    for (const name of Object.keys(config)) {
-      if (PROVIDER_CONFIG_FIELDS.has(name.toLowerCase())) delete config[name]
-    }
+    // 切换类型时移除原服务商的配置和凭据，保留其他自定义字段。
+    for (const name of PROVIDER_CONFIG_FIELDS) delete config[name]
   }
   if (!original || draft.name !== initial.name) {
     if (!draft.name.trim()) throw new Error(t('请输入渠道名称。'))
@@ -174,7 +165,6 @@ export function buildChannelSubmission(
     if (!value && field.required) throw new Error(t('请输入{{value}}。', { value: t(field.label) }))
     setConfigField(config, field.name, value)
     configChanged = true
-    if (field.legacyOther && original?.other) input.other = ''
   }
 
   if (credentials === 'aws') {

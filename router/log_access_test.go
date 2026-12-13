@@ -29,6 +29,47 @@ import (
 	"jiewai-api/relay/channeltype"
 )
 
+func TestManagementAPINamespace(t *testing.T) {
+	f := newLogAccessFixture(t)
+	member := f.user(t, "namespace-member", model.RoleCommonUser)
+	memberAuth := f.login(t, member)
+	adminAuth := f.login(t, f.user(t, "namespace-admin", model.RoleAdminUser))
+
+	f.call(t, logAccessAuth{}, http.MethodGet, "/api/status", "", http.StatusOK, true)
+	f.call(t, memberAuth, http.MethodGet, "/api/user/self", "", http.StatusOK, true)
+	f.call(t, logAccessAuth{}, http.MethodPost, "/api/user/topup", "", http.StatusUnauthorized, false)
+
+	const adminUsers = "/api/admin/user/"
+	f.call(t, logAccessAuth{}, http.MethodGet, adminUsers, "", http.StatusUnauthorized, false)
+	f.call(t, memberAuth, http.MethodGet, adminUsers, "", http.StatusOK, false)
+	f.call(t, adminAuth, http.MethodGet, adminUsers, "", http.StatusOK, true)
+	f.call(t, adminAuth, http.MethodGet, fmt.Sprintf("%s%d", adminUsers, member.Id), "", http.StatusOK, true)
+	f.call(t, adminAuth, http.MethodGet, "/api/admin/group/", "", http.StatusOK, true)
+
+	for _, route := range []struct{ method, path string }{
+		{http.MethodGet, "/api/user/"},
+		{http.MethodGet, fmt.Sprintf("/api/user/%d", member.Id)},
+		{http.MethodPost, "/api/user/manage"},
+		{http.MethodPost, "/api/topup"},
+		{http.MethodGet, "/api/channel/"},
+		{http.MethodGet, "/api/model/"},
+		{http.MethodGet, "/api/option/"},
+		{http.MethodGet, "/api/group/"},
+		{http.MethodGet, "/api/redemption/"},
+		{http.MethodGet, "/api/log/"},
+		{http.MethodGet, "/api/audit/"},
+		{http.MethodGet, "/api/system/update"},
+	} {
+		req := httptest.NewRequest(route.method, route.path, nil)
+		req.AddCookie(adminAuth.cookie)
+		w := httptest.NewRecorder()
+		f.engine.ServeHTTP(w, req)
+		if w.Code != http.StatusNotFound {
+			t.Errorf("%s %s returned HTTP %d, want 404: %s", route.method, route.path, w.Code, w.Body)
+		}
+	}
+}
+
 func TestLogSelfCallFilters(t *testing.T) {
 	f := newLogAccessFixture(t)
 	owner := f.user(t, "log-owner", model.RoleCommonUser)
@@ -106,9 +147,9 @@ func TestLogCleanupRequiresCurrentRoot(t *testing.T) {
 	}
 
 	rootSession := f.login(t, root)
-	path := fmt.Sprintf("/api/log/?category=call&target_timestamp=%d", cutoff)
+	path := fmt.Sprintf("/api/admin/log/?category=call&target_timestamp=%d", cutoff)
 	f.call(t, f.login(t, admin), http.MethodDelete, path, "", http.StatusOK, false)
-	f.call(t, rootSession, http.MethodDelete, fmt.Sprintf("/api/log/?target_timestamp=%d", cutoff), "", http.StatusOK, false)
+	f.call(t, rootSession, http.MethodDelete, fmt.Sprintf("/api/admin/log/?target_timestamp=%d", cutoff), "", http.StatusOK, false)
 	_, data := f.call(t, rootSession, http.MethodDelete, path, "", http.StatusOK, true)
 	if count := decodeLogAccessData[int](t, data); count != 2 {
 		t.Errorf("purged %d rows, want 2 old calls", count)
@@ -118,7 +159,7 @@ func TestLogCleanupRequiresCurrentRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	// This cutoff would delete the boundary row if the saved root role still granted access.
-	stalePath := fmt.Sprintf("/api/log/?category=call&target_timestamp=%d", cutoff+1)
+	stalePath := fmt.Sprintf("/api/admin/log/?category=call&target_timestamp=%d", cutoff+1)
 	f.call(t, rootSession, http.MethodDelete, stalePath, "", http.StatusForbidden, false)
 
 	var remaining []string
@@ -141,7 +182,7 @@ func TestLogCleanupRequiresCurrentRoot(t *testing.T) {
 func TestLogRetentionSettings(t *testing.T) {
 	f := newLogAccessFixture(t)
 	root := f.systemToken(t, f.user(t, "log-root", model.RoleRootUser))
-	const path = "/api/log/retention"
+	const path = "/api/admin/log/retention"
 	_, data := f.call(t, root, http.MethodGet, path, "", http.StatusOK, true)
 	assertLogRetentionDays(t, data, map[string]int{"call": 0, "quota": 0, "channel": 0, "security": 0, "operation": 0})
 
@@ -177,7 +218,7 @@ func TestLogRuntimeDiagnostics(t *testing.T) {
 	f := newLogAccessFixture(t)
 	admin := f.user(t, "log-admin", model.RoleAdminUser)
 	root := f.systemToken(t, f.user(t, "log-root", model.RoleRootUser))
-	const path = "/api/log/runtime"
+	const path = "/api/admin/log/runtime"
 	const code, message = "upstream_request_failed", "Unable to reach upstream"
 	failedAttempt := model.LogAttempt{ChannelId: 17, Outcome: "failed", HTTPStatus: http.StatusBadGateway, ErrorCode: code, ErrorMessage: message}
 	retry := model.Log{
@@ -299,12 +340,13 @@ func TestMoneyTopUpRelaySettlementAndRefund(t *testing.T) {
 			t.Fatalf("wallet = %+v, want balance %q, spent %q and %d requests", row, balance, spent, requests)
 		}
 	}
+	const topUpPath = "/api/admin/topup"
 	topUpBody := fmt.Sprintf(`{"user_id":%d,"remark":"fixture top-up","amount":`, owner.Id)
 	for _, invalid := range []string{`10`, `"1e1"`, `"0.000000001"`} {
-		f.call(t, adminAuth, http.MethodPost, "/api/topup", topUpBody+invalid+`}`, http.StatusOK, false)
+		f.call(t, adminAuth, http.MethodPost, topUpPath, topUpBody+invalid+`}`, http.StatusOK, false)
 	}
 	assertWallet("0", "0", 0)
-	f.call(t, adminAuth, http.MethodPost, "/api/topup", topUpBody+`"10"}`, http.StatusOK, true)
+	f.call(t, adminAuth, http.MethodPost, topUpPath, topUpBody+`"10"}`, http.StatusOK, true)
 	assertWallet("10", "0", 0)
 	_, topUps := f.call(t, ownerAuth, http.MethodGet, "/api/log/self?category=quota&event=admin_topup", "", http.StatusOK, true)
 	credits := decodeLogAccessData[[]model.Log](t, topUps)
@@ -312,10 +354,11 @@ func TestMoneyTopUpRelaySettlementAndRefund(t *testing.T) {
 		credits[0].AmountAfter == nil || *credits[0].AmountAfter != 1_000_000_000 {
 		t.Fatalf("expected one committed credit of 10, got %s", topUps)
 	}
-	_, audit := f.call(t, adminAuth, http.MethodGet, "/api/audit/?action=user_quota_topup&result=success", "", http.StatusOK, true)
+	_, audit := f.call(t, adminAuth, http.MethodGet, "/api/admin/audit/?action=user_quota_topup&result=success", "", http.StatusOK, true)
 	events := decodeLogAccessData[[]model.AuditLog](t, audit)
-	if len(events) != 1 || events[0].After == nil || events[0].After.AmountDelta == nil || *events[0].After.AmountDelta != credits[0].Amount {
-		t.Fatalf("expected one successful top-up audit with the credited amount: %s", audit)
+	if len(events) != 1 || events[0].Route != topUpPath ||
+		events[0].After == nil || events[0].After.AmountDelta == nil || *events[0].After.AmountDelta != credits[0].Amount {
+		t.Fatalf("expected one successful top-up audit for %s with the credited amount: %s", topUpPath, audit)
 	}
 
 	const tokenPath = "/api/token/"
@@ -442,7 +485,7 @@ func newLogAccessFixture(t *testing.T) *logAccessFixture {
 func (f *logAccessFixture) user(t *testing.T, username string, role int) model.User {
 	t.Helper()
 	user := model.User{Username: username, Password: f.passwordHash, Role: role, AffCode: username}
-	if err := f.db.Omit("access_token").Create(&user).Error; err != nil {
+	if err := f.db.Create(&user).Error; err != nil {
 		t.Fatal(err)
 	}
 	return user

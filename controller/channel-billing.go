@@ -10,10 +10,7 @@ import (
 	"time"
 
 	"jiewai-api/common/client"
-	"jiewai-api/common/config"
-	"jiewai-api/common/logger"
 	"jiewai-api/model"
-	"jiewai-api/monitor"
 	"jiewai-api/relay/adaptor/openai"
 	"jiewai-api/relay/channeltype"
 
@@ -299,19 +296,16 @@ func updateChannelOpenRouterBalance(channel *model.Channel) (float64, error) {
 }
 
 func updateChannelBalance(channel *model.Channel) (float64, error) {
-	baseURL := channeltype.ChannelBaseURLs[channel.Type]
-	if channel.GetBaseURL() == "" {
+	if !channeltype.IsValid(channel.Type) {
+		return 0, model.ErrInvalidChannelType
+	}
+	baseURL := channel.GetBaseURL()
+	if baseURL == "" {
+		baseURL = channeltype.ChannelBaseURLs[channel.Type]
 		channel.BaseURL = &baseURL
 	}
 	switch channel.Type {
 	case channeltype.OpenAI:
-		if channel.GetBaseURL() != "" {
-			baseURL = channel.GetBaseURL()
-		}
-	case channeltype.Azure:
-		return 0, errors.New("尚未实现")
-	case channeltype.Custom:
-		baseURL = channel.GetBaseURL()
 	case channeltype.CloseAI:
 		return updateChannelCloseAIBalance(channel)
 	case channeltype.OpenAISB:
@@ -395,56 +389,4 @@ func UpdateChannelBalance(c *gin.Context) {
 		"balance": balance,
 	})
 	return
-}
-
-func updateAllChannelsBalance() error {
-	channels, err := model.GetAllChannels(0, 0, "all")
-	if err != nil {
-		return err
-	}
-	for _, channel := range channels {
-		if channel.Status != model.ChannelStatusEnabled {
-			continue
-		}
-		// TODO: support Azure
-		if channel.Type != channeltype.OpenAI && channel.Type != channeltype.Custom {
-			continue
-		}
-		balance, err := updateChannelBalance(channel)
-		if err != nil {
-			continue
-		} else {
-			// err is nil & balance <= 0 means quota is used up
-			if balance <= 0 {
-				monitor.DisableChannel(channel.Id, channel.Name, "余额不足")
-			}
-		}
-		time.Sleep(config.RequestInterval)
-	}
-	return nil
-}
-
-func UpdateAllChannelsBalance(c *gin.Context) {
-	//err := updateAllChannelsBalance()
-	//if err != nil {
-	//	c.JSON(http.StatusOK, gin.H{
-	//		"success": false,
-	//		"message": err.Error(),
-	//	})
-	//	return
-	//}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-	})
-	return
-}
-
-func AutomaticallyUpdateChannels(frequency int) {
-	for {
-		time.Sleep(time.Duration(frequency) * time.Minute)
-		logger.SysLog("updating all channels")
-		_ = updateAllChannelsBalance()
-		logger.SysLog("channels update done")
-	}
 }

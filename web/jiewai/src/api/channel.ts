@@ -23,7 +23,6 @@ export interface ChannelSummary {
 
 export interface ChannelDetail extends ChannelSummary {
   base_url: string | null
-  other: string | null
   model_mapping: string | null
   config: string
 }
@@ -33,10 +32,7 @@ export interface ChannelInput {
   name?: string
   key?: string
   base_url?: string
-  other?: string
-  models?: string
   group?: string
-  model_mapping?: string
   config?: string
   priority?: number
   weight?: number
@@ -44,7 +40,7 @@ export interface ChannelInput {
 
 export type ChannelTestScope = 'all' | 'disabled'
 
-const CHANNEL_PATH = '/api/channel'
+const CHANNEL_PATH = '/api/admin/channel'
 const BASE_URL: string = import.meta.env.VITE_API_BASE ?? ''
 
 function toSummary({ id, type, status, name, weight, priority, test_time, response_time, balance, balance_updated_time, spent_amount, models, group }: ChannelSummary): ChannelSummary {
@@ -66,8 +62,8 @@ export async function searchChannels(keyword: string, signal?: AbortSignal): Pro
 export async function getChannel(id: number, signal?: AbortSignal): Promise<ChannelDetail> {
   const channel = await request<ChannelDetail>(`${CHANNEL_PATH}/${id}`, { signal })
   if (channel?.id !== id) throw new ApiError('无法加载渠道详情。')
-  const { base_url, other, model_mapping, config } = channel
-  return { ...toSummary(channel), base_url, other, model_mapping, config }
+  const { base_url, model_mapping, config } = channel
+  return { ...toSummary(channel), base_url, model_mapping, config }
 }
 
 export const createChannel = (body: ChannelInput & { key: string }) =>

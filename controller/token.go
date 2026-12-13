@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -94,8 +93,6 @@ type tokenWriteRequest struct {
 	model.Token
 	RemainingAmount optionalAmount                    `json:"remaining_amount"`
 	UnlimitedQuota  *bool                             `json:"unlimited_quota"`
-	RemainQuota     json.RawMessage                   `json:"remain_quota"`
-	UsedQuota       json.RawMessage                   `json:"used_quota"`
 	ModelScope      optionalTokenScopeField[string]   `json:"model_scope"`
 	Models          optionalTokenScopeField[*string]  `json:"models"`
 	ModelGroupIDs   optionalTokenScopeField[[]int]    `json:"model_group_ids"`
@@ -103,9 +100,6 @@ type tokenWriteRequest struct {
 }
 
 func validateToken(token tokenWriteRequest) (tokenModelScopeEdit, error) {
-	if token.RemainQuota != nil || token.UsedQuota != nil {
-		return tokenModelScopeEdit{}, fmt.Errorf("请使用 remaining_amount 设置令牌剩余金额")
-	}
 	if token.RemainingAmount.value != nil && *token.RemainingAmount.value < 0 {
 		return tokenModelScopeEdit{}, fmt.Errorf("令牌剩余金额不能为负数")
 	}
@@ -123,7 +117,7 @@ func validateToken(token tokenWriteRequest) (tokenModelScopeEdit, error) {
 
 func AddToken(c *gin.Context) {
 	var token tokenWriteRequest
-	if err := c.ShouldBindJSON(&token); err != nil {
+	if err := decodeWriteJSON(c.Request, &token); err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": err.Error(),
@@ -199,7 +193,7 @@ func UpdateToken(c *gin.Context) {
 	userId := c.GetInt(ctxkey.Id)
 	statusOnly := c.Query("status_only") != ""
 	var token tokenWriteRequest
-	if err := c.ShouldBindJSON(&token); err != nil {
+	if err := decodeWriteJSON(c.Request, &token); err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": err.Error(),

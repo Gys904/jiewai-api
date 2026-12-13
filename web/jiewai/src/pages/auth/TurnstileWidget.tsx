@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { PendingButton } from '../../components/common/PendingButton'
+import { useStatus } from '../../contexts/status'
 import { useTheme, type ColorScheme } from '../../contexts/theme'
 
 type TurnstileOptions = {
@@ -65,16 +66,18 @@ interface TurnstileWidgetProps {
 export function TurnstileWidget({ siteKey, onTokenChange }: TurnstileWidgetProps) {
   const { t, i18n } = useTranslation()
   const { colorScheme } = useTheme()
+  const { reload } = useStatus()
   const language = i18n.resolvedLanguage === 'en' ? 'en' : 'zh-CN'
   const container = useRef<HTMLDivElement>(null)
   const publishToken = useEffectEvent(onTokenChange)
   const [attempt, setAttempt] = useState(0)
   const [phase, setPhase] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [refreshing, setRefreshing] = useState(false)
 
   useEffect(() => {
     const element = container.current
     publishToken(null)
-    if (!siteKey || !element) return
+    if (!siteKey || !element || refreshing) return
 
     let active = true
     let widget: { api: TurnstileApi; id: string } | undefined
@@ -108,28 +111,36 @@ export function TurnstileWidget({ siteKey, onTokenChange }: TurnstileWidgetProps
 
     return () => {
       active = false
+      publishToken(null)
       if (widget) widget.api.remove(widget.id)
     }
-  }, [siteKey, language, colorScheme, attempt])
+  }, [siteKey, language, colorScheme, attempt, refreshing])
 
-  if (!siteKey) return <p className='text-sm text-danger' role='alert'>{t('站点尚未配置人机验证站点密钥')}</p>
+  async function retry() {
+    setRefreshing(true)
+    setPhase('loading')
+    try {
+      await reload()
+    } finally {
+      setAttempt((value) => value + 1)
+      setRefreshing(false)
+    }
+  }
 
-  const retrying = phase === 'loading' && attempt > 0
+  const retrying = refreshing || (Boolean(siteKey) && phase === 'loading' && attempt > 0)
 
   return (
     <div className='flex min-w-0 flex-col items-center gap-2'>
-      <div ref={container} className='flex w-full justify-center' />
+      {siteKey && <div ref={container} className='flex w-full justify-center' />}
+      {!siteKey && <p className='text-sm text-danger' role='alert'>{t('站点尚未配置人机验证站点密钥')}</p>}
       {phase === 'error' && <p className='text-sm text-danger' role='alert'>{t('人机验证失败或已过期')}</p>}
-      {(phase === 'error' || retrying) && (
+      {(!siteKey || phase === 'error' || retrying) && (
         <PendingButton
           type='button'
           size='sm'
           variant='tertiary'
           isPending={retrying}
-          onPress={() => {
-            setPhase('loading')
-            setAttempt((value) => value + 1)
-          }}
+          onPress={() => void retry()}
         >
           {t('重新验证')}
         </PendingButton>

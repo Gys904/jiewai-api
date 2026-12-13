@@ -17,34 +17,31 @@ import (
 )
 
 func GetStatus(c *gin.Context) {
+	verifyEmail, _ := config.EmailOptions()
+	turnstileEnabled, turnstileSiteKey, _ := config.TurnstileOptions()
+	github, google, serverAddress := model.CachedOAuthStatus()
+	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
 		"data": gin.H{
-			"version":                     common.Version,
-			"update_repository":           selfupdate.Repository,
-			"start_time":                  common.StartTime,
-			"email_verification":          config.EmailVerificationEnabled,
-			"github_oauth":                config.GitHubOAuthEnabled,
-			"github_client_id":            config.GitHubClientId,
-			"lark_client_id":              config.LarkClientId,
-			"system_name":                 config.SystemName,
-			"logo":                        config.Logo,
-			"footer_html":                 config.Footer,
-			"wechat_qrcode":               config.WeChatAccountQRCodeImageURL,
-			"wechat_login":                config.WeChatAuthEnabled,
-			"server_address":              config.ServerAddress,
-			"turnstile_check":             config.TurnstileCheckEnabled,
-			"turnstile_site_key":          config.TurnstileSiteKey,
-			"top_up_link":                 config.TopUpLink,
-			"chat_link":                   config.ChatLink,
-			"display_currency":            config.DisplayCurrencyLabel(),
-			"oidc":                        config.OidcEnabled,
-			"oidc_client_id":              config.OidcClientId,
-			"oidc_well_known":             config.OidcWellKnown,
-			"oidc_authorization_endpoint": config.OidcAuthorizationEndpoint,
-			"oidc_token_endpoint":         config.OidcTokenEndpoint,
-			"oidc_userinfo_endpoint":      config.OidcUserinfoEndpoint,
+			"version":             common.Version,
+			"update_repository":   selfupdate.Repository,
+			"start_time":          common.StartTime,
+			"email_verification":  verifyEmail,
+			"github_oauth":        github.Ready,
+			"google_oauth":        google.Ready,
+			"github_callback_url": github.CallbackURL,
+			"google_callback_url": google.CallbackURL,
+			"system_name":         config.SystemName,
+			"logo":                config.Logo,
+			"footer_html":         config.Footer,
+			"server_address":      serverAddress,
+			"turnstile_check":     turnstileEnabled,
+			"turnstile_site_key":  turnstileSiteKey,
+			"top_up_link":         config.TopUpLink,
+			"chat_link":           config.ChatLink,
+			"display_currency":    config.DisplayCurrencyLabel(),
 		},
 	})
 	return

@@ -35,7 +35,7 @@ export function TokenActions({ apiKey, isUpdating, onCopy, onReveal, onEdit, onD
               <Header>{t('复制导入链接')}</Header>
               {clients.map(({ name, url }) => (
                 <Dropdown.Item key={name} id={`copy-${name}`} onAction={() => url && onCopy(url, name)}>
-                  <Label>{url ? name : t('{{name}}（需配置聊天链接）', { name })}</Label>
+                  <Label>{url ? name : t('{{name}}（需配置外部导入链接）', { name })}</Label>
                 </Dropdown.Item>
               ))}
             </Dropdown.Section>
@@ -50,7 +50,7 @@ export function TokenActions({ apiKey, isUpdating, onCopy, onReveal, onEdit, onD
                     if (url) window.open(url, '_blank', 'noopener,noreferrer')
                   }}
                 >
-                  <Label>{url ? name : t('{{name}}（需配置聊天链接）', { name })}</Label>
+                  <Label>{url ? name : t('{{name}}（需配置外部导入链接）', { name })}</Label>
                 </Dropdown.Item>
               ))}
             </Dropdown.Section>

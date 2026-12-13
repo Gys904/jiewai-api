@@ -28,7 +28,7 @@ export interface OptionCard {
   title: string
   description?: string
   link?: { label: string; href: string }
-  callbackPath?: string
+  callbackStatusKey?: 'github_callback_url' | 'google_callback_url'
   fullWidth?: boolean
   splitGroups?: boolean
   groups: readonly OptionGroup[]
@@ -54,7 +54,7 @@ export const adminSections: Record<SettingSection, readonly OptionCard[]> = {
         {
           fields: [
             { key: 'ServerAddress', label: '外部访问地址', kind: 'url', placeholder: 'https://yourdomain.com', trimTrailingSlash: true, refreshStatus: true },
-            { key: 'ChatLink', label: '聊天页面链接', kind: 'url', refreshStatus: true },
+            { key: 'ChatLink', label: '外部聊天客户端导入链接', kind: 'url', description: '仅用于 API 密钥页的客户端导入，不影响站内聊天。', refreshStatus: true },
           ],
         },
       ],
@@ -167,14 +167,14 @@ export const adminSections: Record<SettingSection, readonly OptionCard[]> = {
           columns: 2,
           fields: [
             { key: 'SMTPAccount', label: 'SMTP 账户' },
-            { key: 'SMTPFrom', label: 'SMTP 发送者邮箱', description: '留空使用 SMTP 账户。' },
+            { key: 'SMTPFrom', label: 'SMTP 发送者邮箱', description: '发送邮件前必须填写。' },
             { key: 'SMTPToken', label: 'SMTP 访问凭证', kind: 'secret', wide: true },
           ],
         },
       ],
     },
     {
-      id: 'github', title: 'GitHub OAuth', saveLabel: '保存 GitHub OAuth 设置', callbackPath: '/oauth/github',
+      id: 'github', title: 'GitHub OAuth', saveLabel: '保存 GitHub OAuth 设置', callbackStatusKey: 'github_callback_url',
       link: { label: '管理 GitHub OAuth 应用', href: 'https://github.com/settings/developers' },
       groups: [
         {
@@ -182,42 +182,21 @@ export const adminSections: Record<SettingSection, readonly OptionCard[]> = {
           fields: [
             { key: 'GitHubOAuthEnabled', label: '允许使用 GitHub 登录和注册', kind: 'switch', prerequisite: 'GitHubClientId', refreshStatus: true, wide: true },
             { key: 'GitHubClientId', label: 'GitHub Client ID', refreshStatus: true },
-            { key: 'GitHubClientSecret', label: 'GitHub Client Secret', kind: 'secret' },
+            { key: 'GitHubClientSecret', label: 'GitHub Client Secret', kind: 'secret', refreshStatus: true },
           ],
         },
       ],
     },
     {
-      id: 'lark', title: '飞书授权登录', saveLabel: '保存飞书 OAuth 设置', callbackPath: '/oauth/lark',
-      link: { label: '管理飞书应用', href: 'https://open.feishu.cn/app' },
+      id: 'google', title: 'Google OAuth', saveLabel: '保存 Google OAuth 设置', callbackStatusKey: 'google_callback_url',
+      link: { label: '管理 Google OAuth 客户端', href: 'https://console.cloud.google.com/apis/credentials' },
       groups: [
         {
           columns: 2,
           fields: [
-            { key: 'LarkClientId', label: '飞书 App ID', refreshStatus: true },
-            { key: 'LarkClientSecret', label: '飞书 App Secret', kind: 'secret' },
-          ],
-        },
-      ],
-    },
-    {
-      id: 'wechat', title: 'WeChat Server', saveLabel: '保存 WeChat Server 设置',
-      link: { label: '了解 WeChat Server', href: 'https://github.com/songquanpeng/wechat-server' },
-      fullWidth: true,
-      splitGroups: true,
-      groups: [
-        {
-          title: '服务器连接',
-          fields: [
-            { key: 'WeChatServerAddress', label: 'WeChat Server 地址', kind: 'url', placeholder: 'https://yourdomain.com', trimTrailingSlash: true },
-            { key: 'WeChatServerToken', label: 'WeChat Server 访问凭证', kind: 'secret' },
-          ],
-        },
-        {
-          title: '登录与公众号',
-          fields: [
-            { key: 'WeChatAuthEnabled', label: '允许使用微信登录和注册', kind: 'switch', prerequisite: 'WeChatServerAddress', refreshStatus: true },
-            { key: 'WeChatAccountQRCodeImageURL', label: '微信公众号二维码图片链接', kind: 'url', refreshStatus: true },
+            { key: 'GoogleOAuthEnabled', label: '允许使用 Google 登录和注册', kind: 'switch', prerequisite: 'GoogleClientId', refreshStatus: true, wide: true },
+            { key: 'GoogleClientId', label: 'Google Client ID', refreshStatus: true },
+            { key: 'GoogleClientSecret', label: 'Google Client Secret', kind: 'secret', refreshStatus: true },
           ],
         },
       ],

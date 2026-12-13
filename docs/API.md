@@ -7,15 +7,43 @@
 
 ## 鉴权
 
-管理 API 支持通过登录会话 Cookie 或系统访问令牌鉴权。登录后，在「个人资料」的「系统访问令牌」中点击「添加令牌」，将生成的令牌放入 `Authorization` 请求头。
+管理端接口使用 `/api/admin`，用户端和站点公开接口仍使用 `/api`。模型调用接口路径不变。
+
+管理 API 支持通过登录会话 Cookie 或系统访问令牌鉴权，并检查当前账号权限。在线升级需要 Root 登录会话。注册不会自动生成令牌。登录后，在「个人资料」的「系统访问令牌」中点击「添加令牌」，将生成的令牌放入 `Authorization` 请求头。
 
 下面的示例使用管理员的系统访问令牌测试 ID 为 `1` 的渠道。
 
 ```http
-GET /api/channel/test/1 HTTP/1.1
+GET /api/admin/channel/test/1 HTTP/1.1
 Host: localhost:3000
 Authorization: Bearer SYSTEM_ACCESS_TOKEN
 ```
+
+启用 Turnstile 后，`POST /api/user/login`、`POST /api/user/register`、`GET /api/verification` 和 `GET /api/reset_password` 的每次请求（包括重试）都需要通过 `X-Turnstile-Token` 请求头提交一个新 token。不要将 token 放入 URL。注册流程发完邮件验证码后，需要刷新验证控件再提交注册。
+
+### 在线升级
+
+管理员可通过 `GET /api/admin/system/releases?check=1` 查看当前运行版本和发布摘要。该接口不读取安装清单，不包含安装任务。Root 登录会话可通过 `GET /api/admin/system/update?check=1` 同时检查可安装版本和当前任务；不带 `check=1` 时只读本地状态和已有发布信息。发布检查失败时会明确提示，不表示已经是最新版本。
+
+`POST /api/admin/system/update` 接收 `version`、`request_id` 和 `previous_job_id`。`version` 必须是当前检查到的可安装正式版；`request_id` 是预先保存的随机 32 位小写十六进制标识；`previous_job_id` 是检查时看到的最新任务 ID，没有则传空字符串。HTTP 202 表示任务已保存，同一请求标识对应 `job.id`，不代表升级成功。重复提交当前已保存的同标识、同目标请求只返回该任务；上一任务已变化时拒绝创建。若没有收到回复，通过状态接口查找这个任务，不自动重新安装。
+
+兼容号不同或需要数据库迁移时，使用手动镜像升级。回退只切换程序，不回滚业务数据库。
+
+### 第三方登录
+
+仅支持 GitHub 和 Google。先在后台设置公开站点地址（例如 `https://api.example.com`，不带子路径），再在各自的 OAuth 应用注册后台显示的完整回调地址。GitHub 的回调路径为 `/oauth/github`，Google 为 `/oauth/google`。填好对应的 Client ID 和 Client Secret 后再启用。公网使用 HTTPS；本机开发可用 HTTP 回环地址。
+
+登录页和个人资料从同一站点发起授权：`POST /api/oauth/<provider>/start` 接收 `{ "intent": "login" }` 或 `{ "intent": "bind" }`；`provider` 只能是 `github` 或 `google`。个人资料绑定需要当前登录会话，不能用系统访问令牌发起。回调页通过 `POST /api/oauth/<provider>` 提交 `code` 和 `state`。授权只能完成一次；失败后重新发起。
+
+首次第三方登录遵循站点的注册开关。不会按第三方邮箱自动合并账号或设置找回邮箱；需要找回密码的用户应在个人资料验证并绑定自己的邮箱。
+
+### 站内聊天
+
+`/chat` 仅使用浏览器的登录会话，不创建或使用 API 密钥。管理员先配置站点的「外部访问地址」，再为用户分组发布已定价、声明支持文字输入和文字输出的模型。首版接入 OpenAI 和 OpenAI 兼容渠道的文字流式回复。
+
+`GET /api/chat/models` 返回当前账号可用的模型别名；`POST /api/chat/completions` 从配置的同源站点接收模型和纯文字对话，返回 SSE。对话按所选模型价格从账号余额预扣和结算。聊天历史只保存在当前浏览器；发送时会把本轮上下文交给服务端和所选上游处理。公网 `/v1` 的鉴权、额度和结算方式不变。
+
+站内聊天使用兼容号 5 的账本约定。旧测试实例须统一更换匹配镜像后再使用站内聊天，不要在同一个账本上同时运行不同兼容号的程序。
 
 ## 请求格式与响应格式
 
@@ -41,7 +69,7 @@ Authorization: Bearer SYSTEM_ACCESS_TOKEN
 **GET** `/api/user/self`
 
 ### 为给定用户充值余额
-**POST** `/api/topup`
+**POST** `/api/admin/topup`
 ```json
 {
   "user_id": 1,
@@ -50,7 +78,7 @@ Authorization: Bearer SYSTEM_ACCESS_TOKEN
 }
 ```
 
-`amount` 是使用站点计价单位的正十进制字符串，最多 8 位小数。旧整数点数 `quota` 不再接受。管理员通过 `PUT /api/user/` 提交 `balance` 是设置当前可用余额，`POST /api/topup` 则是在现有余额上增加金额。两者不是同一操作。
+`amount` 是使用站点计价单位的正十进制字符串，最多 8 位小数。管理员通过 `PUT /api/admin/user/` 提交 `balance` 是设置当前可用余额，`POST /api/admin/topup` 则是在现有余额上增加金额。两者不是同一操作。
 
 用户数据返回 `balance`、`spent_amount`，令牌使用 `remaining_amount`、`spent_amount` 和独立的 `unlimited_quota` 标记，兑换码金额为 `amount`。消费日志和统计也用 `amount`。这些金额字段均使用十进制字符串；令牌数和请求数仍为整数。
 
@@ -60,7 +88,7 @@ Authorization: Bearer SYSTEM_ACCESS_TOKEN
 
 ## 上下文区间计价
 
-Root 可以通过 `GET /api/option/model_prices` 读取价格，通过 `PUT /api/option/model_prices` 保存。每条价格按渠道类型和映射后的上游模型名共享。支持区间的价格行会返回 `supports_context_pricing`。按 Token 计费的聊天、Responses 和受支持的原生文本生成可使用区间，按次计费期间原区间配置会保留。
+Root 可以通过 `GET /api/admin/option/model_prices` 读取价格，通过 `PUT /api/admin/option/model_prices` 保存。每条价格按渠道类型和映射后的上游模型名共享。支持区间的价格行会返回 `supports_context_pricing`。按 Token 计费的聊天、Responses 和受支持的原生文本生成可使用区间，按次计费期间原区间配置会保留。
 
 可以在现有保存请求中追加 `context_tiers`。以下是区间部分的示例，单价沿用模型价格的每百万 Token 单位。
 

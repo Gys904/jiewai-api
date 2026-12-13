@@ -1,15 +1,17 @@
 import { createContext, useContext } from 'react'
-import type { SystemRelease } from '../lib/systemUpdate'
+import type { useSystemUpgrade } from '../hooks/useSystemUpgrade'
+import type { SystemReleaseSummary } from '../lib/systemUpdate'
 
 export interface SystemUpdateContextValue {
   repository: string | null
   currentVersion?: string
-  release: SystemRelease | null
+  release: SystemReleaseSummary['published']
+  releaseStatus: SystemReleaseSummary['release_status']
   releaseUrl?: string
   checkedAt?: number
   checking: boolean
-  hasUpdate: boolean
-  isCurrent: boolean
+  checkDisabled: boolean
+  upgrade?: ReturnType<typeof useSystemUpgrade>
   ignored: boolean
   checkNow: () => void
   setIgnored: (ignored: boolean) => void

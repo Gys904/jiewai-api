@@ -14,6 +14,7 @@ import (
 	"jiewai-api/common/config"
 	"jiewai-api/common/logger"
 	"jiewai-api/common/money"
+	"jiewai-api/relay/relaymode"
 )
 
 const (
@@ -121,6 +122,9 @@ func (r *ChargeReservation) MarkDispatched(ctx context.Context, channelID int, m
 			}
 			return nil
 		}
+		if charge.TokenID == 0 {
+			tokenName = ""
+		}
 		return requireWalletWrite(tx.Model(&charge).Updates(map[string]any{
 			"dispatched": true, "channel_id": channelID, "model_name": modelName,
 			"token_name": tokenName, "lease_until": now + int64(RelayChargeLease/time.Second),
@@ -164,6 +168,9 @@ func (r *ChargeReservation) PrepareSettlement(ctx context.Context, log *Log) err
 		PromptTokens: log.PromptTokens, CompletionTokens: log.CompletionTokens,
 		CreatedAt: log.CreatedAt, IsStream: log.IsStream, Outcome: log.Outcome,
 		ElapsedTime: log.ElapsedTime, SystemPromptReset: log.SystemPromptReset, Billing: log.Billing,
+	}
+	if s.record.TokenID == 0 {
+		snapshot.TokenName = ""
 	}
 	if capture := RelayLogFromContext(ctx); capture != nil {
 		snapshot.RequestedModel, snapshot.Protocol, snapshot.Endpoint = capture.RequestedModel, capture.Protocol, capture.Endpoint
@@ -240,6 +247,8 @@ func (r *ChargeReservation) Refund(ctx context.Context) error {
 func checkRelayRefundHeadroom(tx *gorm.DB, userID, tokenID int, available money.Amount) error {
 	query := lockWalletRow(tx).Model(&RelayCharge{}).Where("user_id = ? AND held_amount > 0 AND status IN ?", userID,
 		[]string{relayChargeHeld, relayChargeSettlementPending, relayChargeRefundPending})
+	// Account credits must leave room for all its holds; key edits only need
+	// headroom for this key's finite holds.
 	if tokenID != 0 {
 		query = query.Where("token_id = ? AND limited = ?", tokenID, true)
 	}
@@ -264,13 +273,17 @@ func finishRelayCharge(ctx context.Context, ref RelayCharge, expected string) (c
 	var payer User
 	var before, balance, actual money.Amount
 	err = walletTransaction(DB.WithContext(ctx), func(tx *gorm.DB) error {
-		// Keep the order shared with balance edits: payer, key, attempt, then channel.
+		// Keep the order shared with balance edits: payer, optional key, attempt, then channel.
 		if err := lockWalletRow(tx).Select("id", "balance", "spent_amount", "request_count", "email").Take(&payer, "id = ?", ref.UserID).Error; err != nil {
 			return err
 		}
-		token, err := lockChargeToken(tx, ref.UserID, ref.TokenID)
-		if err != nil {
-			return err
+		var token *Token
+		if ref.TokenID != 0 {
+			var err error
+			token, err = lockChargeToken(tx, ref.UserID, ref.TokenID)
+			if err != nil {
+				return err
+			}
 		}
 		if err := lockWalletRow(tx).Take(&charge, "id = ? AND user_id = ? AND token_id = ?", ref.ID, ref.UserID, ref.TokenID).Error; err != nil {
 			return err
@@ -388,21 +401,6 @@ func RecoverRelayCharges(ctx context.Context) error {
 	return errors.Join(failed...)
 }
 
-func RunRelayChargeRecovery(ctx context.Context) {
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
-	for ctx.Err() == nil {
-		if err := RecoverRelayCharges(ctx); err != nil && ctx.Err() == nil {
-			logger.SysErrorf("recover relay charges: %v", err)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
-}
-
 func recordRecoveredRelayCharge(ctx context.Context, charge RelayCharge) {
 	logger.SysLogf("recovered relay charge %s: %s", charge.ID, charge.Status)
 	if charge.Status == relayChargeRefunded {
@@ -426,6 +424,16 @@ func recordRecoveredRelayCharge(ctx context.Context, charge RelayCharge) {
 		}
 		log.Amount = charge.ActualAmount
 		log.Content = "恢复已保存的结算"
+	}
+	// The payer type is durable even when no metering was saved.
+	if charge.TokenID == 0 {
+		log.Source, log.TokenName = WebChatLogSource, ""
+		if log.Protocol == "" {
+			log.Protocol = "openai_chat"
+		}
+		if log.Endpoint == "" {
+			log.Endpoint = relaymode.WebChatCompletionsPath
+		}
 	}
 	if log.Billing == nil {
 		log.Billing = &LogBilling{}

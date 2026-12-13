@@ -12,7 +12,7 @@ export function readManagedModelInput(t: TFunction, upstreamId: string, alias: s
   const upstream = unchangedUpstream ? upstreamId : upstreamId.trim()
   const name = unchangedAlias ? alias : alias.trim() || upstream
 
-  // An edit may leave either field at its exact legacy value.
+  // Only validate names the edit changes.
   if (!unchangedUpstream) {
     if (!upstream || controlCharacter.test(upstreamId)) throw new Error(t('请输入单行上游模型名。'))
     if (Array.from(upstream).length > upstreamNameLimit) {

@@ -1,18 +1,37 @@
 package model
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"jiewai-api/common/config"
 	"jiewai-api/common/logger"
 	"jiewai-api/common/money"
 	billingratio "jiewai-api/relay/billing/ratio"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
-const groupRatioOption = "GroupRatio"
+const (
+	groupRatioOption         = "GroupRatio"
+	emailVerificationOption  = "EmailVerificationEnabled"
+	smtpFromOption           = "SMTPFrom"
+	turnstileCheckOption     = "TurnstileCheckEnabled"
+	turnstileSiteKeyOption   = "TurnstileSiteKey"
+	turnstileSecretKeyOption = "TurnstileSecretKey"
+)
+
+// Keep local publication of related options ordered with database reloads.
+var (
+	emailOptionWriteMu     sync.Mutex
+	turnstileOptionWriteMu sync.Mutex
+)
 
 type Option struct {
 	Key   string `json:"key" gorm:"primaryKey"`
@@ -20,13 +39,27 @@ type Option struct {
 }
 
 func AllOption() ([]*Option, error) {
+	return readOptions(context.Background())
+}
+
+func readOptions(ctx context.Context) ([]*Option, error) {
 	var options []*Option
-	var err error
-	err = DB.Find(&options).Error
+	err := credentialDB(DB).WithContext(ctx).Find(&options).Error
 	return options, err
 }
 
 func InitOptionMap() {
+	initOptionMapDefaults()
+	loadOptionsFromDatabase()
+}
+
+// InitOptionMapForStartup checks a launcher-controlled boot's settings and prices
+// before publishing anything. Missing optional rows still use the normal defaults.
+func InitOptionMapForStartup(ctx context.Context) error {
+	return loadOptions(ctx, true)
+}
+
+func initOptionMapDefaults() {
 	config.OptionMapRWMutex.Lock()
 	groupRatioValue, ok := config.OptionMap[groupRatioOption]
 	if !ok {
@@ -35,11 +68,9 @@ func InitOptionMap() {
 	config.OptionMap = make(map[string]string)
 	config.OptionMap["PasswordLoginEnabled"] = strconv.FormatBool(config.PasswordLoginEnabled)
 	config.OptionMap["PasswordRegisterEnabled"] = strconv.FormatBool(config.PasswordRegisterEnabled)
-	config.OptionMap["EmailVerificationEnabled"] = strconv.FormatBool(config.EmailVerificationEnabled)
-	config.OptionMap["GitHubOAuthEnabled"] = strconv.FormatBool(config.GitHubOAuthEnabled)
-	config.OptionMap["OidcEnabled"] = strconv.FormatBool(config.OidcEnabled)
-	config.OptionMap["WeChatAuthEnabled"] = strconv.FormatBool(config.WeChatAuthEnabled)
-	config.OptionMap["TurnstileCheckEnabled"] = strconv.FormatBool(config.TurnstileCheckEnabled)
+	config.OptionMap[emailVerificationOption] = strconv.FormatBool(config.EmailVerificationEnabled)
+	oauthOptionValues(nil).publishLocked()
+	config.OptionMap[turnstileCheckOption] = strconv.FormatBool(config.TurnstileCheckEnabled)
 	config.OptionMap["RegisterEnabled"] = strconv.FormatBool(config.RegisterEnabled)
 	config.OptionMap["AutomaticDisableChannelEnabled"] = strconv.FormatBool(config.AutomaticDisableChannelEnabled)
 	config.OptionMap["AutomaticEnableChannelEnabled"] = strconv.FormatBool(config.AutomaticEnableChannelEnabled)
@@ -51,7 +82,7 @@ func InitOptionMap() {
 	config.OptionMap["EmailDomainRestrictionEnabled"] = strconv.FormatBool(config.EmailDomainRestrictionEnabled)
 	config.OptionMap["EmailDomainWhitelist"] = strings.Join(config.EmailDomainWhitelist, ",")
 	config.OptionMap["SMTPServer"] = ""
-	config.OptionMap["SMTPFrom"] = ""
+	config.OptionMap[smtpFromOption] = config.SMTPFrom
 	config.OptionMap["SMTPPort"] = strconv.Itoa(config.SMTPPort)
 	config.OptionMap["SMTPAccount"] = ""
 	config.OptionMap["SMTPToken"] = ""
@@ -61,16 +92,10 @@ func InitOptionMap() {
 	config.OptionMap["Footer"] = config.Footer
 	config.OptionMap["SystemName"] = config.SystemName
 	config.OptionMap["Logo"] = config.Logo
-	config.OptionMap["ServerAddress"] = ""
-	config.OptionMap["GitHubClientId"] = ""
-	config.OptionMap["GitHubClientSecret"] = ""
-	config.OptionMap["WeChatServerAddress"] = ""
-	config.OptionMap["WeChatServerToken"] = ""
-	config.OptionMap["WeChatAccountQRCodeImageURL"] = ""
 	config.OptionMap["MessagePusherAddress"] = ""
 	config.OptionMap["MessagePusherToken"] = ""
-	config.OptionMap["TurnstileSiteKey"] = ""
-	config.OptionMap["TurnstileSecretKey"] = ""
+	config.OptionMap[turnstileSiteKeyOption] = config.TurnstileSiteKey
+	config.OptionMap[turnstileSecretKeyOption] = config.TurnstileSecretKey
 	config.OptionMap["SignupBonus"] = config.SignupBonus.String()
 	config.OptionMap["InviterBonus"] = config.InviterBonus.String()
 	config.OptionMap["InviteeBonus"] = config.InviteeBonus.String()
@@ -81,44 +106,136 @@ func InitOptionMap() {
 	config.OptionMap["ChatLink"] = config.ChatLink
 	config.OptionMap["RetryTimes"] = strconv.Itoa(config.RetryTimes)
 	config.OptionMapRWMutex.Unlock()
-	loadOptionsFromDatabase()
 }
 
 func loadOptionsFromDatabase() {
+	if err := loadOptions(context.Background(), false); err != nil {
+		logger.SysError(err.Error())
+	}
+}
+
+func loadOptions(ctx context.Context, startup bool) error {
 	modelPriceWriteMu.Lock()
 	defer modelPriceWriteMu.Unlock()
+	emailOptionWriteMu.Lock()
+	defer emailOptionWriteMu.Unlock()
+	turnstileOptionWriteMu.Lock()
+	defer turnstileOptionWriteMu.Unlock()
+	oauthOptionWriteMu.Lock()
+	defer oauthOptionWriteMu.Unlock()
 
-	options, err := AllOption()
+	options, err := readOptions(ctx)
 	if err != nil {
-		logger.SysError("failed to load options: " + err.Error())
-		return
+		if ctx.Err() != nil {
+			return fmt.Errorf("failed to load options: %w", ctx.Err())
+		}
+		// A database/scan error could contain stored credentials.
+		return errors.New("failed to load options from database")
 	}
-	var encodedPrices, legacyPrices string
+	var encodedPrices string
+	var groupRatio *Option
+	var ordinary []*Option
+	email := emailOptions{verification: "false"}
+	turnstile := turnstileOptions{enabled: "false"}
+	oauth := make(oauthOptionValues, len(oauthOptionKeys))
 	for _, option := range options {
+		if startup {
+			if err := validateStartupOption(option.Key, option.Value); err != nil {
+				return err
+			}
+		}
+		if isOAuthOption(option.Key) {
+			oauth[option.Key] = option.Value
+			continue
+		}
 		switch option.Key {
 		case modelPricesOption:
 			encodedPrices = option.Value
-			continue
-		case modelTokenPricesOption:
-			legacyPrices = option.Value
-			continue
-		case "Theme", "ModelRatio", "CompletionRatio":
-			continue
+		case groupRatioOption:
+			groupRatio = option
+		case emailVerificationOption:
+			email.verification = option.Value
+		case smtpFromOption:
+			email.from = option.Value
+		case turnstileCheckOption:
+			turnstile.enabled = option.Value
+		case turnstileSiteKeyOption:
+			turnstile.siteKey = option.Value
+		case turnstileSecretKeyOption:
+			turnstile.secretKey = option.Value
+		default:
+			ordinary = append(ordinary, option)
 		}
-		err := updateOptionMap(option.Key, option.Value)
+	}
+	var publishRatios func()
+	if groupRatio != nil {
+		publishRatios, err = billingratio.PrepareGroupRatioUpdate(groupRatio.Value)
 		if err != nil {
+			err = fmt.Errorf("invalid %s option: %w", groupRatioOption, err)
+			if startup {
+				return err
+			}
+			logger.SysError(err.Error())
+		}
+	}
+	prices, priceErr := decodeModelPrices(encodedPrices)
+	if priceErr != nil {
+		err := fmt.Errorf("failed to load model prices: %w", priceErr)
+		if startup {
+			return err
+		}
+		logger.SysError(err.Error())
+	}
+	if startup {
+		if email.verification == "true" && strings.TrimSpace(email.from) == "" {
+			return fmt.Errorf("invalid %s option: %w", emailVerificationOption, errEmailSenderRequired)
+		}
+		if turnstile.enabled == "true" && !turnstile.hasKeys() {
+			return fmt.Errorf("invalid %s option: %w", turnstileCheckOption, errTurnstileKeysRequired)
+		}
+		for _, key := range []string{githubOAuthEnabledOption, googleOAuthEnabledOption} {
+			if err := oauth.validateWrite(key); err != nil {
+				return fmt.Errorf("invalid %s option: %w", key, err)
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("failed to load options: %w", err)
+		}
+		initOptionMapDefaults()
+	}
+	for _, option := range ordinary {
+		if err := updateOptionMap(option.Key, option.Value); err != nil {
 			logger.SysError("failed to update option map: " + err.Error())
 		}
 	}
-	if encodedPrices == "" {
-		encodedPrices = legacyPrices
+	if publishRatios != nil {
+		publishGroupRatioOption(groupRatio.Value, publishRatios)
 	}
-	prices, err := decodeModelPrices(encodedPrices)
-	if err != nil {
-		logger.SysError("failed to load model prices: " + err.Error())
-		return
+	// Publish each group from the same database snapshot.
+	email.publish()
+	turnstile.publish()
+	oauth.publish()
+	if priceErr == nil {
+		replaceModelPrices(prices)
 	}
-	replaceModelPrices(prices)
+	return nil
+}
+
+// Check only known auth switches and settings that affect prices or balances.
+// Optional, obsolete and presentation options still use normal refresh behavior.
+func validateStartupOption(key, value string) error {
+	switch key {
+	case "PasswordLoginEnabled", "PasswordRegisterEnabled", "RegisterEnabled", "EmailDomainRestrictionEnabled",
+		emailVerificationOption, turnstileCheckOption, githubOAuthEnabledOption, googleOAuthEnabledOption, "ApproximateTokenEnabled":
+		if value != "true" && value != "false" {
+			return fmt.Errorf("%s must be true or false", key)
+		}
+	case "SignupBonus", "InviterBonus", "InviteeBonus", "ReservationTokenBuffer":
+		if err := ValidateLedgerOption(key, value); err != nil {
+			return fmt.Errorf("invalid %s option: %w", key, err)
+		}
+	}
+	return nil
 }
 
 func SyncOptions(frequency int) {
@@ -144,10 +261,7 @@ func ledgerAmountOption(key string) *money.Amount {
 }
 
 func ValidateLedgerOption(key, value string) error {
-	switch key {
-	case "QuotaPerUnit", "DisplayInCurrencyEnabled", "QuotaForNewUser", "QuotaForInviter", "QuotaForInvitee", "QuotaRemindThreshold", "PreConsumedQuota":
-		return errors.New("旧额度设置已停用。")
-	case "ReservationTokenBuffer":
+	if key == "ReservationTokenBuffer" {
 		if count, err := strconv.ParseInt(value, 10, 64); err != nil || count < 0 {
 			return errors.New("预扣 Token 缓冲量须为非负整数。")
 		}
@@ -164,17 +278,17 @@ func validateOption(key string, value string) error {
 	if err := ValidateLedgerOption(key, value); err != nil {
 		return err
 	}
-	if key == "Theme" {
-		return errors.New("无效的主题")
-	}
-	switch key {
-	case modelPricesOption, modelTokenPricesOption:
+	if key == modelPricesOption {
 		return errors.New("请通过模型价格接口更新价格。")
-	case "ModelRatio", "CompletionRatio":
-		return errors.New("模型倍率已停用，请设置模型价格。")
 	}
 	if key == LogRetentionOption {
 		return ValidateLogRetention(value)
+	}
+	config.OptionMapRWMutex.RLock()
+	_, known := config.OptionMap[key]
+	config.OptionMapRWMutex.RUnlock()
+	if !known {
+		return errors.New("未知设置项。")
 	}
 	if key != config.DisplayCurrencyOption || value == "CNY" || value == "USD" {
 		return nil
@@ -194,10 +308,33 @@ func UpdateOption(key string, value string) error {
 		// A reload must not publish an older database snapshot after this write.
 		modelPriceWriteMu.Lock()
 		defer modelPriceWriteMu.Unlock()
-		return updateGroupRatioOption(value, true)
+		return updateGroupRatioOption(value)
 	}
 	if err := validateOption(key, value); err != nil {
 		return err
+	}
+	if isOAuthOption(key) {
+		return updateOAuthOption(key, value)
+	}
+	switch key {
+	case emailVerificationOption, smtpFromOption:
+		emailOptionWriteMu.Lock()
+		defer emailOptionWriteMu.Unlock()
+		email, err := writeEmailOption(DB, key, value)
+		if err != nil {
+			return err
+		}
+		email.publish()
+		return nil
+	case turnstileCheckOption, turnstileSiteKeyOption, turnstileSecretKeyOption:
+		turnstileOptionWriteMu.Lock()
+		defer turnstileOptionWriteMu.Unlock()
+		turnstile, err := writeTurnstileOption(DB, key, value)
+		if err != nil {
+			return err
+		}
+		turnstile.publish()
+		return nil
 	}
 	// Save to database first
 	option := Option{
@@ -218,17 +355,163 @@ func UpdateOption(key string, value string) error {
 	return updateOptionMap(key, value)
 }
 
-// Both the update and the database reload call this with modelPriceWriteMu held.
-func updateGroupRatioOption(value string, save bool) error {
+// Use the enable row as the shared lock for all writers in an option group.
+// Upserting first handles an absent row and takes SQLite's write lock before reads.
+func lockOptionSwitch(tx *gorm.DB, key string) (string, error) {
+	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&Option{Key: key, Value: "false"}).Error; err != nil {
+		return "", err
+	}
+	var option Option
+	err := optionForUpdate(tx, key).Take(&option).Error
+	return option.Value, err
+}
+
+func optionForUpdate(tx *gorm.DB, key string) *gorm.DB {
+	return tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where(clause.Eq{Column: "key", Value: key})
+}
+
+type emailOptions struct {
+	verification string
+	from         string
+}
+
+var errEmailSenderRequired = errors.New("启用邮箱验证前，请填写 SMTP 发送者邮箱。")
+
+func writeEmailOption(db *gorm.DB, key, value string) (emailOptions, error) {
+	var email emailOptions
+	err := db.Transaction(func(tx *gorm.DB) error {
+		verification, err := lockOptionSwitch(tx, emailVerificationOption)
+		if err != nil {
+			return err
+		}
+		// Read the companion after taking the shared lock so rows inserted by
+		// the previous writer are visible.
+		var sender Option
+		if err := optionForUpdate(tx, smtpFromOption).Find(&sender).Error; err != nil {
+			return err
+		}
+		email = emailOptions{verification: verification, from: sender.Value}
+		switch key {
+		case emailVerificationOption:
+			if value == "true" && strings.TrimSpace(email.from) == "" {
+				return errEmailSenderRequired
+			}
+			email.verification = value
+		case smtpFromOption:
+			value = strings.TrimSpace(value)
+			if value == "" && email.verification == "true" {
+				return errors.New("请先关闭邮箱验证，再清空 SMTP 发送者邮箱。")
+			}
+			email.from = value
+		}
+		return tx.Save(&Option{Key: key, Value: value}).Error
+	})
+	return email, err
+}
+
+// Both the update and the database reload call this with emailOptionWriteMu held.
+func (email emailOptions) publish() {
+	config.OptionMapRWMutex.Lock()
+	defer config.OptionMapRWMutex.Unlock()
+	config.OptionMap[emailVerificationOption] = email.verification
+	config.OptionMap[smtpFromOption] = email.from
+	config.EmailVerificationEnabled = email.verification == "true"
+	config.SMTPFrom = email.from
+}
+
+type turnstileOptions struct {
+	enabled   string
+	siteKey   string
+	secretKey string
+}
+
+func (turnstile turnstileOptions) hasKeys() bool {
+	return strings.TrimSpace(turnstile.siteKey) != "" && strings.TrimSpace(turnstile.secretKey) != ""
+}
+
+var (
+	errTurnstileKeysRequired = errors.New("启用 Turnstile 校验前，请填写 Site Key 和 Secret Key。")
+	errTurnstileDisableFirst = errors.New("请先关闭 Turnstile 校验，再清空 Site Key 或 Secret Key。")
+)
+
+func writeTurnstileOption(db *gorm.DB, key, value string) (turnstileOptions, error) {
+	if key == turnstileCheckOption && value != "true" && value != "false" {
+		return turnstileOptions{}, errors.New("Turnstile 校验开关必须为 true 或 false。")
+	}
+	var turnstile turnstileOptions
+	err := credentialDB(db).Transaction(func(tx *gorm.DB) error {
+		enabled, err := lockOptionSwitch(tx, turnstileCheckOption)
+		if err != nil {
+			return err
+		}
+		var site, secret Option
+		if err := optionForUpdate(tx, turnstileSiteKeyOption).Find(&site).Error; err != nil {
+			return err
+		}
+		if err := optionForUpdate(tx, turnstileSecretKeyOption).Find(&secret).Error; err != nil {
+			return err
+		}
+		turnstile = turnstileOptions{enabled: enabled, siteKey: site.Value, secretKey: secret.Value}
+		switch key {
+		case turnstileCheckOption:
+			if value == "true" && !turnstile.hasKeys() {
+				return errTurnstileKeysRequired
+			}
+			turnstile.enabled = value
+		case turnstileSiteKeyOption, turnstileSecretKeyOption:
+			value = strings.TrimSpace(value)
+			if value == "" && turnstile.enabled == "true" {
+				return errTurnstileDisableFirst
+			}
+			if key == turnstileSiteKeyOption {
+				turnstile.siteKey = value
+			} else {
+				turnstile.secretKey = value
+			}
+		}
+		return tx.Save(&Option{Key: key, Value: value}).Error
+	})
+	switch err {
+	case nil:
+		return turnstile, nil
+	case errTurnstileKeysRequired, errTurnstileDisableFirst:
+		return turnstileOptions{}, err
+	default:
+		// Database errors can include the credential value.
+		return turnstileOptions{}, errors.New("无法保存 Turnstile 设置，请重试。")
+	}
+}
+
+// Both the update and the database reload call this with turnstileOptionWriteMu held.
+func (turnstile turnstileOptions) publish() {
+	turnstile.siteKey = strings.TrimSpace(turnstile.siteKey)
+	turnstile.secretKey = strings.TrimSpace(turnstile.secretKey)
+	config.OptionMapRWMutex.Lock()
+	defer config.OptionMapRWMutex.Unlock()
+	config.OptionMap[turnstileCheckOption] = turnstile.enabled
+	config.OptionMap[turnstileSiteKeyOption] = turnstile.siteKey
+	config.OptionMap[turnstileSecretKeyOption] = turnstile.secretKey
+	// Keep the stored enable flag even if old data is missing a key. Verification
+	// must fail closed until the configuration is repaired or explicitly disabled.
+	config.TurnstileCheckEnabled = turnstile.enabled == "true"
+	config.TurnstileSiteKey = turnstile.siteKey
+	config.TurnstileSecretKey = turnstile.secretKey
+}
+
+func updateGroupRatioOption(value string) error {
 	publish, err := billingratio.PrepareGroupRatioUpdate(value)
 	if err != nil {
 		return err
 	}
-	if save {
-		if err := DB.Save(&Option{Key: groupRatioOption, Value: value}).Error; err != nil {
-			return err
-		}
+	if err := DB.Save(&Option{Key: groupRatioOption, Value: value}).Error; err != nil {
+		return err
 	}
+	publishGroupRatioOption(value, publish)
+	return nil
+}
+
+// Both the update and the database reload call this with modelPriceWriteMu held.
+func publishGroupRatioOption(value string, publish func()) {
 	config.OptionMapRWMutex.Lock()
 	defer config.OptionMapRWMutex.Unlock()
 	if config.OptionMap == nil {
@@ -236,13 +519,9 @@ func updateGroupRatioOption(value string, save bool) error {
 	}
 	publish()
 	config.OptionMap[groupRatioOption] = value
-	return nil
 }
 
 func updateOptionMap(key string, value string) error {
-	if key == groupRatioOption {
-		return updateGroupRatioOption(value, false)
-	}
 	if err := validateOption(key, value); err != nil {
 		return err
 	}
@@ -260,16 +539,6 @@ func updateOptionMap(key string, value string) error {
 			config.PasswordRegisterEnabled = boolValue
 		case "PasswordLoginEnabled":
 			config.PasswordLoginEnabled = boolValue
-		case "EmailVerificationEnabled":
-			config.EmailVerificationEnabled = boolValue
-		case "GitHubOAuthEnabled":
-			config.GitHubOAuthEnabled = boolValue
-		case "OidcEnabled":
-			config.OidcEnabled = boolValue
-		case "WeChatAuthEnabled":
-			config.WeChatAuthEnabled = boolValue
-		case "TurnstileCheckEnabled":
-			config.TurnstileCheckEnabled = boolValue
 		case "RegisterEnabled":
 			config.RegisterEnabled = boolValue
 		case "EmailDomainRestrictionEnabled":
@@ -296,52 +565,18 @@ func updateOptionMap(key string, value string) error {
 		config.SMTPPort = intValue
 	case "SMTPAccount":
 		config.SMTPAccount = value
-	case "SMTPFrom":
-		config.SMTPFrom = value
 	case "SMTPToken":
 		config.SMTPToken = value
-	case "ServerAddress":
-		config.ServerAddress = value
-	case "GitHubClientId":
-		config.GitHubClientId = value
-	case "GitHubClientSecret":
-		config.GitHubClientSecret = value
-	case "LarkClientId":
-		config.LarkClientId = value
-	case "LarkClientSecret":
-		config.LarkClientSecret = value
-	case "OidcClientId":
-		config.OidcClientId = value
-	case "OidcClientSecret":
-		config.OidcClientSecret = value
-	case "OidcWellKnown":
-		config.OidcWellKnown = value
-	case "OidcAuthorizationEndpoint":
-		config.OidcAuthorizationEndpoint = value
-	case "OidcTokenEndpoint":
-		config.OidcTokenEndpoint = value
-	case "OidcUserinfoEndpoint":
-		config.OidcUserinfoEndpoint = value
 	case "Footer":
 		config.Footer = value
 	case "SystemName":
 		config.SystemName = value
 	case "Logo":
 		config.Logo = value
-	case "WeChatServerAddress":
-		config.WeChatServerAddress = value
-	case "WeChatServerToken":
-		config.WeChatServerToken = value
-	case "WeChatAccountQRCodeImageURL":
-		config.WeChatAccountQRCodeImageURL = value
 	case "MessagePusherAddress":
 		config.MessagePusherAddress = value
 	case "MessagePusherToken":
 		config.MessagePusherToken = value
-	case "TurnstileSiteKey":
-		config.TurnstileSiteKey = value
-	case "TurnstileSecretKey":
-		config.TurnstileSecretKey = value
 	case "ReservationTokenBuffer":
 		config.ReservationTokenBuffer, _ = strconv.ParseInt(value, 10, 64)
 	case "RetryTimes":

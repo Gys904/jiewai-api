@@ -9,8 +9,9 @@ export function getLocalPath(value: unknown): string | undefined {
 }
 
 export function storeOAuthReturnPath(path?: string) {
+  const localPath = getLocalPath(path)
   try {
-    if (path) sessionStorage.setItem(OAUTH_RETURN_PATH, path)
+    if (localPath) sessionStorage.setItem(OAUTH_RETURN_PATH, localPath)
     else sessionStorage.removeItem(OAUTH_RETURN_PATH)
   } catch {
     // 浏览器禁用存储时可回到默认页面。

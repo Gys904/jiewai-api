@@ -107,6 +107,7 @@ func TestTokenModelScopeLifecycle(t *testing.T) {
 		return token
 	}
 	for _, fields := range []map[string]any{
+		{"models": nativeGeminiAlias},
 		{"model_scope": "all", "models": nil},
 		{"model_scope": "models", "models": ""},
 		{"model_scope": "models", "models": outside},
@@ -115,10 +116,6 @@ func TestTokenModelScopeLifecycle(t *testing.T) {
 		{"model_scope": "groups", "model_group_ids": []int{first.Id}, "expected_models": []string{nativeClaudeAlias, outside}},
 	} {
 		create(fields, false)
-	}
-	legacy := create(map[string]any{"models": nativeGeminiAlias}, true)
-	if legacy.Models == nil || *legacy.Models != nativeGeminiAlias || len(legacy.ModelGroupIDs) != 0 {
-		t.Fatal("legacy token models were not preserved")
 	}
 	all := create(map[string]any{"model_scope": "all"}, true)
 	if all.Models != nil || len(all.ModelGroupIDs) != 0 {

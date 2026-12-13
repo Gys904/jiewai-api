@@ -25,7 +25,7 @@ type storedModelSettings struct {
 }
 
 // The channel row and settings key scope the declaration to one channel and alias.
-// The target binding also guards against edits made through the legacy channel API.
+// The target binding also guards against direct channel edits to the provider or model mapping.
 type boundModelCapabilities struct {
 	ModelCapabilities
 	ChannelType int    `json:"channel_type"`
@@ -118,9 +118,6 @@ func (channel *Channel) verifiedChatReasoningLevels(upstream string) []string {
 		return nil
 	}
 	version := cfg.APIVersion
-	if version == "" && channel.Other != nil {
-		version = *channel.Other
-	}
 	if version == "" {
 		version = config.GeminiVersion
 	}

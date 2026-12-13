@@ -9,6 +9,7 @@ import (
 
 	"jiewai-api/common"
 	"jiewai-api/common/utils"
+	"jiewai-api/relay/channeltype"
 )
 
 type Ability struct {
@@ -33,8 +34,16 @@ func getSatisfiedChannels(group, model string, channelTypes []int) ([]*Channel, 
 		query = query.Where("type IN ?", channelTypes)
 	}
 	var channels []*Channel
-	err := query.Order("COALESCE(priority, 0) DESC").Find(&channels).Error
-	return channels, err
+	if err := query.Order("COALESCE(priority, 0) DESC").Find(&channels).Error; err != nil {
+		return nil, err
+	}
+	valid := channels[:0]
+	for _, channel := range channels {
+		if channeltype.IsValid(channel.Type) {
+			valid = append(valid, channel)
+		}
+	}
+	return valid, nil
 }
 
 func (channel *Channel) addAbilities(tx *gorm.DB) error {

@@ -2,164 +2,219 @@ package router
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"github.com/gin-contrib/sessions"
-	"github.com/gin-contrib/sessions/cookie"
-	"github.com/gin-gonic/gin"
-	"gorm.io/driver/sqlite"
-	"gorm.io/gorm"
-	"jiewai-api/common"
+	"jiewai-api/common/config"
+	"jiewai-api/common/money"
 	"jiewai-api/model"
 )
 
-func TestSystemTokenLifecycle(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	if err != nil && strings.Contains(err.Error(), "go-sqlite3 requires cgo") {
-		t.Skip("SQLite tests require CGO")
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn, err := db.DB()
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn.SetMaxOpenConns(1)
-	oldDB, oldRedis := model.DB, common.RedisEnabled
-	model.DB, common.RedisEnabled = db, false
+func TestTurnstileProtectsPublicAuthActions(t *testing.T) {
+	f := newLogAccessFixture(t)
+	user := f.user(t, "turnstile-fixture", model.RoleCommonUser)
+	credentials := fmt.Sprintf(`{"username":%q,"password":%q}`, user.Username, logAccessPassword)
+	enabled, siteKey, secretKey := config.TurnstileOptions()
+	config.OptionMapRWMutex.Lock()
+	config.TurnstileCheckEnabled, config.TurnstileSiteKey, config.TurnstileSecretKey = true, "fixture-site", "fixture-secret"
+	config.OptionMapRWMutex.Unlock()
 	t.Cleanup(func() {
-		model.DB, common.RedisEnabled = oldDB, oldRedis
-		_ = conn.Close()
+		config.OptionMapRWMutex.Lock()
+		config.TurnstileCheckEnabled, config.TurnstileSiteKey, config.TurnstileSecretKey = enabled, siteKey, secretKey
+		config.OptionMapRWMutex.Unlock()
 	})
-	if err := db.AutoMigrate(&model.User{}, &model.SystemToken{}); err != nil {
-		t.Fatal(err)
-	}
-	password, err := common.Password2Hash("local-preview-password")
-	if err != nil {
-		t.Fatal(err)
-	}
-	owner := model.User{Username: "owner", Password: password, AffCode: "own1", AccessToken: "fixture-owner-access-token"}
-	other := model.User{Username: "other", Password: password, AffCode: "oth1", AccessToken: "fixture-other-access-token"}
-	for _, user := range []*model.User{&owner, &other} {
-		if err := db.Create(user).Error; err != nil {
-			t.Fatal(err)
+
+	for _, route := range []struct{ method, path, body string }{
+		{http.MethodGet, "/api/verification", ""},
+		{http.MethodGet, "/api/reset_password", ""},
+		{http.MethodPost, "/api/user/register", `{}`},
+		{http.MethodPost, "/api/user/login", credentials},
+	} {
+		w, _ := f.call(t, logAccessAuth{}, route.method, route.path, route.body, http.StatusOK, false)
+		var result struct{ Code string }
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || result.Code != "turnstile_error" {
+			t.Fatalf("%s %s did not require a challenge: %s", route.method, route.path, w.Body)
 		}
+		if w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s %s allowed its verification result to be cached", route.method, route.path)
+		}
+	}
+	w, data := f.call(t, logAccessAuth{}, http.MethodGet, "/api/status", "", http.StatusOK, true)
+	status := decodeLogAccessData[struct {
+		Enabled bool   `json:"turnstile_check"`
+		SiteKey string `json:"turnstile_site_key"`
+	}](t, data)
+	if !status.Enabled || status.SiteKey != "fixture-site" || strings.Contains(string(data), "fixture-secret") || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("public status must expose only fresh, public Turnstile settings")
+	}
+}
+
+func TestSystemTokenLifecycle(t *testing.T) {
+	f := newLogAccessFixture(t)
+	if err := f.db.AutoMigrate(&model.Token{}); err != nil {
+		t.Fatal(err)
+	}
+	oldRegister, oldPasswordRegister := config.RegisterEnabled, config.PasswordRegisterEnabled
+	oldEmail, oldTurnstile := config.EmailVerificationEnabled, config.TurnstileCheckEnabled
+	oldSignup, _, _, _, _ := config.LedgerOptions()
+	const signupBonus money.Amount = 42_000_000
+	config.RegisterEnabled, config.PasswordRegisterEnabled = true, true
+	config.EmailVerificationEnabled, config.TurnstileCheckEnabled = false, false
+	config.OptionMapRWMutex.Lock()
+	config.SignupBonus = signupBonus
+	config.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		config.RegisterEnabled, config.PasswordRegisterEnabled = oldRegister, oldPasswordRegister
+		config.EmailVerificationEnabled, config.TurnstileCheckEnabled = oldEmail, oldTurnstile
+		config.OptionMapRWMutex.Lock()
+		config.SignupBonus = oldSignup
+		config.OptionMapRWMutex.Unlock()
+	})
+
+	const ownerName, ownerPassword = "tokenowner", "fixture-password"
+	credentials := fmt.Sprintf(`{"username":%q,"password":%q}`, ownerName, ownerPassword)
+	f.call(t, logAccessAuth{}, http.MethodPost, "/api/user/register", credentials, http.StatusOK, true)
+	var owner model.User
+	if err := f.db.Where("username = ?", ownerName).Take(&owner).Error; err != nil {
+		t.Fatal(err)
+	}
+	if owner.Balance != signupBonus {
+		t.Fatalf("signup balance = %s, want %s", owner.Balance, signupBonus)
+	}
+	var relayTokens int64
+	if err := f.db.Model(&model.Token{}).Where("user_id = ?", owner.Id).Count(&relayTokens).Error; err != nil || relayTokens != 0 {
+		t.Fatalf("expected no relay tokens on signup, got %d: %v", relayTokens, err)
 	}
 
-	engine := gin.New()
-	engine.Use(sessions.Sessions("session", cookie.NewStore([]byte("isolated-system-token-test-secret"))))
-	SetApiRouter(engine)
-	type response struct {
-		Success bool            `json:"success"`
-		Data    json.RawMessage `json:"data"`
-	}
-	call := func(method, path, body string, session *http.Cookie, token string) (*httptest.ResponseRecorder, response) {
-		t.Helper()
-		req := httptest.NewRequest(method, path, strings.NewReader(body))
-		if body != "" {
-			req.Header.Set("Content-Type", "application/json")
-		}
-		if session != nil {
-			req.AddCookie(session)
-		}
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
-		}
-		recorder := httptest.NewRecorder()
-		engine.ServeHTTP(recorder, req)
-		var result response
-		if err := json.Unmarshal(recorder.Body.Bytes(), &result); err != nil {
-			t.Fatalf("%s %s returned an invalid response (HTTP %d)", method, path, recorder.Code)
-		}
-		return recorder, result
-	}
-	login := func(username string) *http.Cookie {
-		t.Helper()
-		body := `{"username":"` + username + `","password":"local-preview-password"}`
-		recorder, result := call(http.MethodPost, "/api/user/login", body, nil, "")
-		cookies := recorder.Result().Cookies()
-		if !result.Success || len(cookies) != 1 {
-			t.Fatalf("failed to sign in test account %s", username)
-		}
-		return cookies[0]
-	}
 	const listPath = "/api/user/system_tokens"
-	ownerSession, otherSession := login(owner.Username), login(other.Username)
-	add := func() model.SystemToken {
+	list := func(session logAccessAuth) []model.SystemToken {
 		t.Helper()
-		recorder, result := call(http.MethodPost, listPath, "{}", ownerSession, "")
-		var item model.SystemToken
-		if !result.Success || recorder.Header().Get("Cache-Control") != "no-store" ||
-			json.Unmarshal(result.Data, &item) != nil || item.Id == "" || item.Token == "" || item.CreatedTime == 0 {
+		recorder, data := f.call(t, session, http.MethodGet, listPath, "", http.StatusOK, true)
+		if recorder.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal("expected an uncached token list")
+		}
+		return decodeLogAccessData[[]model.SystemToken](t, data)
+	}
+	add := func(session logAccessAuth) model.SystemToken {
+		t.Helper()
+		recorder, data := f.call(t, session, http.MethodPost, listPath, "{}", http.StatusOK, true)
+		item := decodeLogAccessData[model.SystemToken](t, data)
+		if recorder.Header().Get("Cache-Control") != "no-store" || !model.IsSystemTokenID(item.Id) || item.Token == "" || item.CreatedTime == 0 {
 			t.Fatal("expected an uncached created token")
 		}
 		return item
 	}
-	canAuthenticate := func(token string) bool {
-		_, result := call(http.MethodGet, "/api/user/self", "", nil, token)
-		return result.Success
+	checkAuth := func(token model.SystemToken, success bool) {
+		t.Helper()
+		f.call(t, logAccessAuth{token: token.Token}, http.MethodGet, "/api/user/self", "", http.StatusOK, success)
 	}
 
-	first, second := add(), add()
-	_, responseList := call(http.MethodGet, listPath, "", ownerSession, "")
-	var tokens []model.SystemToken
-	if !responseList.Success || json.Unmarshal(responseList.Data, &tokens) != nil || len(tokens) != 3 ||
-		tokens[2].Token != owner.AccessToken || first.Id == second.Id {
-		t.Fatal("expected both new tokens and the existing token for this account")
+	loggedIn, _ := f.call(t, logAccessAuth{}, http.MethodPost, "/api/user/login", credentials, http.StatusOK, true)
+	cookies := loggedIn.Result().Cookies()
+	if len(cookies) != 1 {
+		t.Fatal("expected a login cookie for the new account")
 	}
-	if !canAuthenticate(first.Token) || !canAuthenticate(second.Token) || !canAuthenticate(owner.AccessToken) {
-		t.Fatal("adding must leave every token usable")
+	ownerSession := logAccessAuth{cookie: cookies[0]}
+	legacyRequest := httptest.NewRequest(http.MethodGet, "/api/user/token", nil)
+	legacyRequest.AddCookie(ownerSession.cookie)
+	legacyResponse := httptest.NewRecorder()
+	f.engine.ServeHTTP(legacyResponse, legacyRequest)
+	if legacyResponse.Code != http.StatusNotFound {
+		t.Fatalf("GET /api/user/token returned HTTP %d, want 404: %s", legacyResponse.Code, legacyResponse.Body)
 	}
-	_, otherList := call(http.MethodGet, listPath, "", otherSession, "")
-	var otherTokens []model.SystemToken
-	if !otherList.Success || json.Unmarshal(otherList.Data, &otherTokens) != nil || len(otherTokens) != 1 ||
-		otherTokens[0].Token != other.AccessToken {
-		t.Fatal("another account must see only its own tokens")
+	if tokens := list(ownerSession); tokens == nil || len(tokens) != 0 {
+		t.Fatal("expected an empty system-token list for a new account")
 	}
-	recorder, result := call(http.MethodGet, listPath, "", nil, first.Token)
-	if recorder.Code != http.StatusUnauthorized || result.Success {
-		t.Fatal("listing credentials requires a signed-in session")
+
+	otherSession := f.login(t, f.user(t, "tokenother", model.RoleCommonUser))
+	first, second := add(ownerSession), add(ownerSession)
+	other := add(otherSession)
+	tokens := list(ownerSession)
+	if len(tokens) != 2 || first.Id == second.Id {
+		t.Fatal("expected two separately issued system tokens")
 	}
+	byID := map[string]string{tokens[0].Id: tokens[0].Token, tokens[1].Id: tokens[1].Token}
+	if byID[first.Id] != first.Token || byID[second.Id] != second.Token {
+		t.Fatal("owner token list does not contain both issued tokens")
+	}
+	if tokens := list(otherSession); len(tokens) != 1 || tokens[0].Id != other.Id || tokens[0].Token != other.Token {
+		t.Fatal("another account must see only its own system token")
+	}
+	checkAuth(first, true)
+	checkAuth(second, true)
+	f.call(t, logAccessAuth{token: first.Token}, http.MethodGet, listPath, "", http.StatusUnauthorized, false)
 
 	firstPath := listPath + "/" + first.Id
-	call(http.MethodDelete, firstPath, "", otherSession, "")
-	if !canAuthenticate(first.Token) {
-		t.Fatal("another account must not be able to revoke the token")
+	f.call(t, otherSession, http.MethodDelete, firstPath, "", http.StatusOK, true)
+	checkAuth(first, true)
+	f.call(t, ownerSession, http.MethodDelete, firstPath, "", http.StatusOK, true)
+	checkAuth(first, false)
+	checkAuth(second, true)
+
+	if err := f.db.Model(&owner).UpdateColumn("status", model.UserStatusDeleted).Error; err != nil {
+		t.Fatal(err)
 	}
-	_, result = call(http.MethodDelete, firstPath, "", ownerSession, "")
-	if !result.Success || canAuthenticate(first.Token) || !canAuthenticate(second.Token) {
-		t.Fatal("deleting a token must revoke only that token")
+	f.call(t, ownerSession, http.MethodGet, listPath, "", http.StatusUnauthorized, false)
+	checkAuth(second, false)
+}
+
+func TestInitialRootTokenSeeding(t *testing.T) {
+	// A missing relay token table makes the last operation of root creation fail.
+	db := newLogAccessDB(t, &model.User{}, &model.SystemToken{})
+	oldDB := model.DB
+	oldRelay, oldSystem := config.InitialRootToken, config.InitialRootAccessToken
+	const relayValue, systemValue = "localrootrelayfixture", "local-root-system-fixture"
+	model.DB = db
+	config.InitialRootToken, config.InitialRootAccessToken = relayValue, systemValue
+	t.Cleanup(func() {
+		model.DB = oldDB
+		config.InitialRootToken, config.InitialRootAccessToken = oldRelay, oldSystem
+	})
+
+	if err := model.CreateRootAccountIfNeed(); err == nil || !strings.Contains(err.Error(), "INITIAL_ROOT_TOKEN") {
+		t.Fatalf("root bootstrap with missing relay table = %v; want a relay token provisioning error", err)
+	}
+	for _, table := range []any{&model.User{}, &model.SystemToken{}} {
+		var count int64
+		if err := db.Model(table).Count(&count).Error; err != nil || count != 0 {
+			t.Fatalf("after failed root bootstrap, %T count = %d: %v", table, count, err)
+		}
+	}
+	if err := db.AutoMigrate(&model.Token{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.CreateRootAccountIfNeed(); err != nil {
+		t.Fatal(err)
+	}
+	root, systemID := model.ValidateAccessToken("Bearer " + systemValue)
+	if root == nil || root.Role != model.RoleRootUser || !model.IsSystemTokenID(systemID) {
+		t.Fatal("configured root system token did not authenticate with a modern ID")
+	}
+	items, err := model.GetSystemTokens(root.Id)
+	if err != nil || len(items) != 1 || items[0].Id != systemID || items[0].Token != systemValue || items[0].CreatedTime == 0 {
+		t.Fatalf("configured root system token is not in the current token list: %v", err)
+	}
+	relay, err := model.ValidateUserToken(relayValue)
+	if err != nil || relay == nil || relay.UserId != root.Id || !relay.UnlimitedQuota {
+		t.Fatalf("configured root relay token did not authenticate with unlimited quota: %v", err)
 	}
 
-	legacyPath := listPath + "/" + tokens[2].Id
-	_, result = call(http.MethodDelete, legacyPath, "", ownerSession, "")
-	owner.DisplayName = "Edited profile"
-	if err := owner.Update(false); err != nil {
+	if err := model.DeleteSystemToken(root.Id, systemID); err != nil {
 		t.Fatal(err)
 	}
-	if !result.Success || canAuthenticate(owner.AccessToken) || !canAuthenticate(second.Token) {
-		t.Fatal("a profile update must not restore a revoked legacy token")
-	}
-	if _, _, err := owner.UpdateAsAdmin(false, nil); err != nil {
+	if err := model.DeleteTokenById(relay.Id, root.Id); err != nil {
 		t.Fatal(err)
 	}
-	if canAuthenticate(owner.AccessToken) {
-		t.Fatal("an administrative profile update must not restore a revoked legacy token")
-	}
-	_, result = call(http.MethodGet, "/api/user/token", "", ownerSession, "")
-	var rotated string
-	if !result.Success || json.Unmarshal(result.Data, &rotated) != nil || !canAuthenticate(rotated) || !canAuthenticate(second.Token) {
-		t.Fatal("legacy issuance must return a usable string and preserve list tokens")
-	}
-	if err := db.Model(&owner).UpdateColumn("status", model.UserStatusDeleted).Error; err != nil {
+	if err := model.CreateRootAccountIfNeed(); err != nil {
 		t.Fatal(err)
 	}
-	recorder, result = call(http.MethodGet, listPath, "", ownerSession, "")
-	if recorder.Code != http.StatusUnauthorized || result.Success || canAuthenticate(second.Token) || canAuthenticate(rotated) {
-		t.Fatal("deleted users must lose access through both sessions and tokens")
+	if user, _ := model.ValidateAccessToken(systemValue); user != nil {
+		t.Fatal("startup restored a revoked root system token")
+	}
+	if token, err := model.ValidateUserToken(relayValue); token != nil || err == nil {
+		t.Fatal("startup restored a revoked root relay token")
 	}
 }

@@ -19,6 +19,7 @@ type Meta struct {
 	TokenId      int
 	TokenName    string
 	UserId       int
+	WebChat      bool
 	Group        string
 	ModelMapping map[string]string
 	// BaseURL is the proxy url set in the channel config
@@ -40,6 +41,11 @@ type Meta struct {
 }
 
 func GetByContext(c *gin.Context) *Meta {
+	webChat := c.GetBool(ctxkey.WebChat) && c.Request.URL.Path == relaymode.WebChatCompletionsPath
+	requestPath := c.Request.URL.String()
+	if webChat {
+		requestPath = "/v1/chat/completions"
+	}
 	meta := Meta{
 		Mode:               relaymode.GetByPath(c.Request.URL.Path),
 		ChannelType:        c.GetInt(ctxkey.Channel),
@@ -47,12 +53,13 @@ func GetByContext(c *gin.Context) *Meta {
 		TokenId:            c.GetInt(ctxkey.TokenId),
 		TokenName:          c.GetString(ctxkey.TokenName),
 		UserId:             c.GetInt(ctxkey.Id),
+		WebChat:            webChat,
 		Group:              c.GetString(ctxkey.Group),
 		ModelMapping:       c.GetStringMapString(ctxkey.ModelMapping),
 		OriginModelName:    c.GetString(ctxkey.RequestModel),
 		BaseURL:            c.GetString(ctxkey.BaseURL),
 		APIKey:             strings.TrimPrefix(c.Request.Header.Get("Authorization"), "Bearer "),
-		RequestURLPath:     c.Request.URL.String(),
+		RequestURLPath:     requestPath,
 		ForcedSystemPrompt: c.GetString(ctxkey.SystemPrompt),
 		StartTime:          time.Now(),
 	}
@@ -60,7 +67,7 @@ func GetByContext(c *gin.Context) *Meta {
 	if ok {
 		meta.Config = cfg.(model.ChannelConfig)
 	}
-	if meta.BaseURL == "" {
+	if meta.BaseURL == "" && channeltype.IsValid(meta.ChannelType) {
 		meta.BaseURL = channeltype.ChannelBaseURLs[meta.ChannelType]
 	}
 	meta.APIType = channeltype.ToAPIType(meta.ChannelType)

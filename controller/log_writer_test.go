@@ -162,7 +162,7 @@ func TestManualChannelProbeWritesNativeHistory(t *testing.T) {
 			c, _ := gin.CreateTestContext(w)
 			c.Params = gin.Params{{Key: "id", Value: strconv.Itoa(channel.Id)}}
 			c.Set(ctxkey.Id, account.Id)
-			request := httptest.NewRequest(http.MethodGet, "/api/channel/test/"+strconv.Itoa(channel.Id)+"?model=probe-alias", nil)
+			request := httptest.NewRequest(http.MethodGet, "/api/admin/channel/test/"+strconv.Itoa(channel.Id)+"?model=probe-alias", nil)
 			c.Request = request.WithContext(helper.SetRequestID(request.Context(), "probe-fixture"))
 			TestChannel(c)
 			var response struct {

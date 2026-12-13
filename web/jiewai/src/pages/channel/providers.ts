@@ -23,7 +23,6 @@ interface ProviderField {
 
 interface ProviderConfigField extends ProviderField {
   name: 'api_version' | 'library_id' | 'plugin' | 'user_id'
-  legacyOther?: boolean
   defaultValue?: string
 }
 
@@ -31,7 +30,6 @@ interface ChannelProvider {
   id: number
   label: string
   protocol?: ChannelProtocol
-  editOnly?: boolean
   baseUrl?: ProviderField | false
   config?: ProviderConfigField
   credentials?: 'aws' | 'vertex'
@@ -58,8 +56,12 @@ const CHANNEL_PROVIDERS: ChannelProvider[] = [
     id: 50,
     label: 'OpenAI 兼容',
     protocol: 'openai',
-    editOnly: true,
-    baseUrl: { label: 'Base URL', required: true, placeholder: 'https://api.example.com/v1', description: '填写上游 OpenAI SDK 使用的 Base URL，通常以 /v1 结尾。' },
+    baseUrl: {
+      label: 'Base URL',
+      required: true,
+      placeholder: 'https://api.example.com/v1',
+      description: '填写上游接口的 Base URL，包含其 API 路径前缀（如 /v1）。此类型不会自动添加 /v1。',
+    },
     tip: RESPONSES_TIP,
   },
   {
@@ -78,7 +80,7 @@ const CHANNEL_PROVIDERS: ChannelProvider[] = [
     label: 'Azure OpenAI',
     protocol: 'openai',
     baseUrl: { label: 'Azure OpenAI Endpoint', required: true, placeholder: 'https://your-resource.openai.azure.com' },
-    config: { name: 'api_version', label: '默认 API 版本', legacyOther: true, defaultValue: '2024-03-01-preview' },
+    config: { name: 'api_version', label: '默认 API 版本', defaultValue: '2024-03-01-preview' },
     tip: '部署名称需与映射后的模型名称一致。聊天请求使用移除圆点后的部署名称。',
   },
   { id: 11, label: 'PaLM2' },
@@ -91,7 +93,7 @@ const CHANNEL_PROVIDERS: ChannelProvider[] = [
       placeholder: 'https://generativelanguage.googleapis.com',
       description: '填写 API 版本路径前的服务地址。留空使用 https://generativelanguage.googleapis.com。',
     },
-    config: { name: 'api_version', label: 'API 版本', legacyOther: true, placeholder: '如 v1beta', description: '留空时由服务端按模型选择 API 版本。' },
+    config: { name: 'api_version', label: 'API 版本', placeholder: '如 v1beta', description: '留空时由服务端按模型选择 API 版本。' },
   },
   {
     id: 51,
@@ -116,7 +118,7 @@ const CHANNEL_PROVIDERS: ChannelProvider[] = [
   {
     id: 17,
     label: '阿里通义千问',
-    config: { name: 'plugin', label: '插件参数', legacyOther: true, description: '对应上游请求的 X-DashScope-Plugin 请求头。' },
+    config: { name: 'plugin', label: '插件参数', description: '对应上游请求的 X-DashScope-Plugin 请求头。' },
     tip: '百炼的 OpenAI 兼容接口请使用「阿里云百炼」。',
   },
   { id: 49, label: '阿里云百炼', protocol: 'openai' },
@@ -124,7 +126,7 @@ const CHANNEL_PROVIDERS: ChannelProvider[] = [
     id: 18,
     label: '讯飞星火认知',
     keyHint: 'APPID|APISecret|APIKey',
-    config: { name: 'api_version', label: '星火 API 版本', legacyOther: true, placeholder: '如 v2.1', description: '模型名称未指定版本时使用此配置。' },
+    config: { name: 'api_version', label: '星火 API 版本', placeholder: '如 v2.1', description: '模型名称未指定版本时使用此配置。' },
     tip: '此类型使用 WebSocket。HTTP 接口请使用「讯飞星火认知 V2」。',
   },
   { id: 48, label: '讯飞星火认知 V2', protocol: 'openai', keyHint: 'HTTP 服务接口认证密钥' },
@@ -159,17 +161,8 @@ const CHANNEL_PROVIDERS: ChannelProvider[] = [
   { id: 44, label: 'SiliconFlow', protocol: 'openai', balance: 'cny' },
   { id: 45, label: 'xAI', protocol: 'openai' },
   { id: 46, label: 'Replicate' },
-  {
-    id: 8,
-    label: '自定义渠道',
-    protocol: 'openai',
-    editOnly: true,
-    baseUrl: { label: '代理地址', required: true, placeholder: 'https://api.example.com', description: '上游路径会附加原始请求路径，例如 /v1/chat/completions。' },
-    tip: RESPONSES_TIP,
-    balance: 'usd',
-  },
   { id: 22, label: '知识库：FastGPT', protocol: 'openai', baseUrl: { label: '私有部署地址', placeholder: 'https://fastgpt.run/api/openapi' }, keyHint: 'APIKey-AppId' },
-  { id: 21, label: '知识库：AI Proxy', config: { name: 'library_id', label: '知识库 ID', legacyOther: true } },
+  { id: 21, label: '知识库：AI Proxy', config: { name: 'library_id', label: '知识库 ID' } },
   { id: 20, label: 'OpenRouter', protocol: 'openai', balance: 'usd' },
   { id: 2, label: '代理：API2D', protocol: 'openai' },
   { id: 5, label: '代理：OpenAI-SB', protocol: 'openai', balance: 'cny-scaled' },
@@ -186,11 +179,6 @@ export function getProvider(id: number): ChannelProvider {
   return CHANNEL_PROVIDERS.find((option) => option.id === id) ?? { id, label: id === 0 ? '未知' : '类型 {{value}}' }
 }
 
-export function getProtocolProviders(protocol: ChannelProtocol, originalType?: number): ChannelProvider[] {
-  const matchesProtocol = (provider: ChannelProvider) => (provider.protocol ?? 'other') === protocol
-  const options = CHANNEL_PROVIDERS.filter((provider) => matchesProtocol(provider) && !provider.editOnly)
-  if (originalType === undefined || options.some(({ id }) => id === originalType)) return options
-
-  const original = getProvider(originalType)
-  return matchesProtocol(original) ? [original, ...options] : options
+export function getProtocolProviders(protocol: ChannelProtocol): ChannelProvider[] {
+  return CHANNEL_PROVIDERS.filter((provider) => (provider.protocol ?? 'other') === protocol)
 }

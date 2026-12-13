@@ -6,8 +6,6 @@ import { useTranslation } from 'react-i18next'
 import { PendingButton } from '../components/common/PendingButton'
 import { roleLabel } from '../constants/roles'
 import { useAuth } from '../contexts/auth'
-import { useStatus } from '../contexts/status'
-import { getWebUrl } from '../lib/webUrl'
 import { NAV } from './navigation'
 
 const ROW = 'flex h-9 w-full shrink-0 items-center justify-start gap-3 rounded-2xl px-2 py-1.5 text-start text-sm font-medium'
@@ -21,12 +19,11 @@ export function SidebarContents({ onNavigate }: { onNavigate?: () => void }) {
   const { t } = useTranslation()
   const { pathname } = useLocation()
   const { user, logout } = useAuth()
-  const { status } = useStatus()
   const [signingOut, setSigningOut] = useState(false)
   const [expansion, setExpansion] = useState<Record<string, { pathname: string; open: boolean }>>({})
   const name = user?.display_name || user?.username || ''
   const role = user?.role ?? 0
-  const items = NAV.filter(({ minRole, chat }) => role >= (minRole ?? 0) && (!chat || getWebUrl(status?.chat_link)))
+  const items = NAV.filter(({ minRole }) => role >= (minRole ?? 0))
   const firstManagementPath = items.find(({ minRole }) => minRole !== undefined)?.to
 
   return (

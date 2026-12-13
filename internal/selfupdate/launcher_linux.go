@@ -15,7 +15,7 @@ func ownedByLauncher(info os.FileInfo) bool {
 }
 
 func lockStateDir(dir string) (*os.File, error) {
-	file, err := lockPrivateFile(filepath.Join(dir, "launcher.lock"), true)
+	file, err := lockPrivateFile(filepath.Join(dir, "launcher.lock"), true, true)
 	if errors.Is(err, errLockBusy) {
 		return nil, errManagerRunning
 	}
@@ -23,11 +23,17 @@ func lockStateDir(dir string) (*os.File, error) {
 }
 
 func lockPackageFiles(dir string, nonblocking bool) (*os.File, error) {
-	return lockPrivateFile(filepath.Join(dir, "packages.lock"), nonblocking)
+	return lockPrivateFile(filepath.Join(dir, "packages.lock"), nonblocking, false)
 }
 
-func lockPrivateFile(path string, nonblocking bool) (*os.File, error) {
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+func lockPrivateFile(path string, nonblocking, allowReadOnly bool) (*os.File, error) {
+	const flags = syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|flags, 0o600)
+	if allowReadOnly && (errors.Is(err, syscall.EROFS) || errors.Is(err, syscall.EACCES)) {
+		// flock still protects an existing launcher lock on a locally mounted
+		// read-only filesystem. Never skip the lock to fall back to the bundle.
+		file, err = os.OpenFile(path, os.O_RDONLY|flags, 0)
+	}
 	if err != nil {
 		return nil, err
 	}

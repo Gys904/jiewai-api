@@ -2,7 +2,7 @@ import { useRef, useState, type SyntheticEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router'
 import { Button, Card, Form, Input, Label, TextField, toast } from '@heroui/react'
-import { resetPassword, sendPasswordResetEmail } from '../../../api/authFlows'
+import { isTurnstileError, resetPassword, sendPasswordResetEmail } from '../../../api/authFlows'
 import { ApiError } from '../../../api/client'
 import { PendingButton } from '../../../components/common/PendingButton'
 import { useStatus } from '../../../contexts/status'
@@ -14,30 +14,32 @@ import { useResendCountdown } from '../useResendCountdown'
 
 export function PasswordResetPage() {
   const { t } = useTranslation()
-  const { status } = useStatus()
+  const { status, reload } = useStatus()
   const [email, setEmail] = useState('')
   const [pending, setPending] = useState(false)
-  const [turnstileToken, setTurnstileToken] = useState<string | null>(null)
+  const [turnstileToken, setTurnstileToken] = useState<{ widgetKey: string; value: string } | null>(null)
   const [challengeAttempt, setChallengeAttempt] = useState(0)
   const resend = useResendCountdown()
   const needsChallenge = status?.turnstile_check === true
-  const challengeRequired = needsChallenge && !turnstileToken
+  const siteKey = status?.turnstile_site_key?.trim() ?? ''
+  const widgetKey = `${siteKey}:${challengeAttempt}`
+  const token = needsChallenge && turnstileToken?.widgetKey === widgetKey ? turnstileToken.value : undefined
+  const challengeRequired = needsChallenge && !token
 
   async function onSubmit(event: SyntheticEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!status || pending || resend.seconds || challengeRequired || !email.trim()) return
     setPending(true)
     try {
-      await sendPasswordResetEmail(email.trim(), needsChallenge ? turnstileToken ?? undefined : undefined)
+      await sendPasswordResetEmail(email.trim(), token)
       resend.start()
       toast.success(t('重置链接已发送，请查收邮件'))
     } catch (err) {
       toast.danger(t(err instanceof ApiError ? err.message : '发送重置邮件失败，请稍后重试'))
+      if (isTurnstileError(err)) await reload()
     } finally {
-      if (needsChallenge) {
-        setTurnstileToken(null)
-        setChallengeAttempt((value) => value + 1)
-      }
+      setTurnstileToken(null)
+      setChallengeAttempt((value) => value + 1)
       setPending(false)
     }
   }
@@ -52,9 +54,13 @@ export function PasswordResetPage() {
               <Input fullWidth />
             </TextField>
             {!status ? <AuthStatusMessage /> : null}
-            {needsChallenge ? (
-              <TurnstileWidget key={`${status?.turnstile_site_key}:${challengeAttempt}`} siteKey={status?.turnstile_site_key ?? ''} onTokenChange={setTurnstileToken} />
-            ) : null}
+            {needsChallenge && (
+              <TurnstileWidget
+                key={widgetKey}
+                siteKey={siteKey}
+                onTokenChange={(value) => setTurnstileToken(value ? { widgetKey, value } : null)}
+              />
+            )}
             <PendingButton type='submit' fullWidth isPending={pending} isDisabled={!status || Boolean(resend.seconds) || challengeRequired}>
               {!pending && resend.seconds ? t('{{seconds}} 秒后重发', { seconds: resend.seconds }) : t('发送重置邮件')}
             </PendingButton>

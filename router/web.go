@@ -34,7 +34,9 @@ func SetWebRouter(router *gin.Engine, buildFS embed.FS) {
 			controller.RelayNotFound(c)
 			return
 		}
-		c.Header("Cache-Control", "no-cache")
+		if !middleware.IsOAuthPath(c.Request.URL.Path) {
+			c.Header("Cache-Control", "no-cache")
+		}
 		if !hasFrontend {
 			c.String(http.StatusServiceUnavailable, config.DefaultSystemName+" frontend assets are unavailable")
 			return

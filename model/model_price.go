@@ -22,10 +22,9 @@ import (
 )
 
 const (
-	modelPricesOption      = "ModelPrices"
-	modelTokenPricesOption = "ModelTokenPrices"
-	TokensPerMillion       = 1_000_000
-	maxContextInputTokens  = 1<<53 - 1 // JavaScript's largest safe integer.
+	modelPricesOption     = "ModelPrices"
+	TokensPerMillion      = 1_000_000
+	maxContextInputTokens = 1<<53 - 1 // JavaScript's largest safe integer.
 )
 
 var (
@@ -292,7 +291,7 @@ func defaultModelPriceType(name string, channelType int) string {
 
 func pricingModels(db *gorm.DB, includeInactive bool, channelID int) ([]ModelPrice, error) {
 	var channels []Channel
-	query := db.Select("id", "type", "status", "models", "model_mapping", "draft_models", "model_settings", "config", "system_prompt").
+	query := db.Select("id", "type", "status", "models", "model_mapping", "draft_models", "model_settings").
 		Where("type <> ?", channeltype.Proxy)
 	if !includeInactive {
 		query = query.Where("status = ?", ChannelStatusEnabled)
@@ -418,18 +417,7 @@ func readConfiguredModelPrices(db *gorm.DB) (map[string]ModelPriceRates, error) 
 	if err := db.Find(&option, Option{Key: modelPricesOption}).Error; err != nil {
 		return nil, err
 	}
-	return decodeStoredModelPrices(db, option.Value)
-}
-
-func decodeStoredModelPrices(db *gorm.DB, value string) (map[string]ModelPriceRates, error) {
-	if value == "" {
-		var legacy Option
-		if err := db.Find(&legacy, Option{Key: modelTokenPricesOption}).Error; err != nil {
-			return nil, err
-		}
-		value = legacy.Value
-	}
-	return decodeModelPrices(value)
+	return decodeModelPrices(option.Value)
 }
 
 func saveModelPrice(db *gorm.DB, row *ModelPrice, expectedVersion *string) error {
@@ -441,7 +429,7 @@ func saveModelPrice(db *gorm.DB, row *ModelPrice, expectedVersion *string) error
 	if query.Error != nil {
 		return query.Error
 	}
-	prices, err := decodeStoredModelPrices(db, option.Value)
+	prices, err := decodeModelPrices(option.Value)
 	if err != nil {
 		return err
 	}

@@ -1,7 +1,7 @@
 import type { LogEntry } from '../types/api'
 import { request } from './client'
 
-const OPTIONS_PATH = '/api/option/'
+const OPTIONS_PATH = '/api/admin/option/'
 const MODEL_PRICES_PATH = `${OPTIONS_PATH}model_prices`
 
 interface OptionEntry {
@@ -76,7 +76,6 @@ export function normalizeFastPrices(fast?: ModelTextRates): ModelTextRates | und
 }
 
 function isSecretOption(key: string): boolean {
-  // GetOptions in Go also returns TurnstileSecretKey, which ends in neither Token nor Secret.
   return /(?:Token|Secret(?:Key)?)$/i.test(key)
 }
 
@@ -212,7 +211,7 @@ export async function updateModelPrice(
   return saved
 }
 
-const LOG_MAINTENANCE_PATH = '/api/log/'
+const LOG_MAINTENANCE_PATH = '/api/admin/log/'
 
 export const LOG_CATEGORIES = ['call', 'quota', 'channel', 'security', 'operation'] as const
 export const MAX_LOG_RETENTION_DAYS = 3650

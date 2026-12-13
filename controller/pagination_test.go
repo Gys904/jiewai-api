@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -72,11 +73,11 @@ func TestListHandlersUseRequestedPagination(t *testing.T) {
 	for id := 1; id <= 3; id++ {
 		label := "pagination-" + strconv.Itoa(id)
 		rows := []any{
-			&model.User{Id: id, Username: label, Role: model.RoleAdminUser, AccessToken: label, AffCode: label},
+			&model.User{Id: id, Username: label, Role: model.RoleAdminUser, AffCode: label},
 			&model.Channel{Id: id},
 			&model.Token{Id: id, UserId: caller.Id, Key: label},
 			&model.Redemption{Id: id, Key: label},
-			&model.Log{Id: id, UserId: caller.Id, Content: label},
+			&model.Log{Id: id, UserId: caller.Id, Type: model.LogTypeConsume, Content: label},
 			&model.AuditLog{ID: int64(id), OwnerID: caller.Id, ActorID: caller.Id, Category: model.AuditCategorySecurity},
 		}
 		for _, row := range rows {
@@ -100,24 +101,28 @@ func TestListHandlersUseRequestedPagination(t *testing.T) {
 		handler gin.HandlerFunc
 		want    listEntry
 	}{
-		{"/api/channel/", GetAllChannels, listEntry{ID: 2}},
-		{"/api/user/", GetAllUsers, listEntry{ID: 2}},
+		{"/api/admin/channel/", GetAllChannels, listEntry{ID: 2}},
+		{"/api/admin/user/", GetAllUsers, listEntry{ID: 2}},
 		{"/api/token/", GetAllTokens, listEntry{ID: 2}},
-		{"/api/redemption/", GetAllRedemptions, listEntry{ID: 2}},
-		{"/api/log/", GetAllLogs, listEntry{ID: 2, Content: "pagination-2"}},
-		{"/api/log/self", GetUserLogs, listEntry{Content: "pagination-2"}},
-		{"/api/audit/", GetAuditLogs, listEntry{ID: 2}},
+		{"/api/admin/redemption/", GetAllRedemptions, listEntry{ID: 2}},
+		{"/api/admin/log/?category=call", GetAllLogs, listEntry{ID: 2, Content: "pagination-2"}},
+		{"/api/log/self?category=call", GetUserLogs, listEntry{Content: "pagination-2"}},
+		{"/api/admin/audit/", GetAuditLogs, listEntry{ID: 2}},
 		{"/api/audit/self", GetSecurityLogs, listEntry{ID: 2}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.path, func(t *testing.T) {
-			request := httptest.NewRequest(http.MethodGet, tt.path+"?p=1&page_size=1", nil)
+			separator := "?"
+			if strings.Contains(tt.path, "?") {
+				separator = "&"
+			}
+			request := httptest.NewRequest(http.MethodGet, tt.path+separator+"p=1&page_size=1", nil)
 			response := callMoneyTestHandler[listResponse](t, tt.handler, request, caller)
 			if !response.Success || len(response.Data) != 1 || response.Data[0] != tt.want {
 				t.Fatalf("response = %+v, want success with one row %+v", response, tt.want)
 			}
 
-			request = httptest.NewRequest(http.MethodGet, tt.path+"?page_size=51", nil)
+			request = httptest.NewRequest(http.MethodGet, tt.path+separator+"page_size=51", nil)
 			response = callMoneyTestHandler[listResponse](t, tt.handler, request, caller)
 			if response.Success || response.Message == "" {
 				t.Errorf("response = %+v, want an error for page_size=51", response)

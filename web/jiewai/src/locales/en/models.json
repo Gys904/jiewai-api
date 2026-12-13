@@ -1,0 +1,20 @@
+{
+  "模型广场": "Model catalog",
+  "按分组查看已上架的模型和参数。此目录不代表当前账号或 API 密钥有权调用这些模型。": "Browse published models and their parameters by group. Listing a model here does not grant your account or API key access to it.",
+  "无法加载模型广场。": "Unable to load the model catalog.",
+  "此分组暂无模型。": "No models in this group yet.",
+  "暂无模型参数。": "No model parameters available.",
+  "方案 {{value}}": "Variant {{value}}",
+  "未声明": "Not declared",
+  "基础参考价": "Base reference prices",
+  "暂无适用的参考价。": "No applicable reference prices.",
+  "未乘以用户分组倍率，实际调用费用可能不同。": "Prices exclude the user group multiplier. The actual charge may differ.",
+  "文本翻译": "Text translation",
+  "未列出的 Fast 费率沿用标准价。": "Unlisted Fast rates inherit the standard rates.",
+  "上下文计费区间": "Context pricing tiers",
+  "按输入 Token 总量选档。区间起点是计费门槛，不是模型的上下文上限。": "The total input token count selects the tier. A tier threshold is for pricing, not the model's context limit.",
+  "各档只列已配置的覆盖项，其余标准价沿用基础价，Fast 沿用基础 Fast 覆盖或本档标准价。": "Each tier shows only configured overrides. Unlisted standard rates inherit base rates. Unlisted Fast rates inherit the base Fast override if set, otherwise the tier's standard rate.",
+  "输入达到 {{value}} Tokens（含）": "From {{value}} input tokens (inclusive)",
+  "标准覆盖": "Standard overrides",
+  "未配置覆盖项。": "No overrides configured."
+}

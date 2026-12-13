@@ -44,50 +44,46 @@ func auditSecurity(action, target string, prepare auditPrepare) auditRoute {
 }
 
 var auditRoutes = map[auditRouteKey]auditRoute{
-	{http.MethodPost, "/api/user/login"}:                  auditSecurity("password_login", "user", auditPasswordLogin),
-	{http.MethodGet, "/api/oauth/github"}:                 auditSecurity("github_login", "user", auditOAuth),
-	{http.MethodGet, "/api/oauth/oidc"}:                   auditSecurity("oidc_login", "user", auditOAuth),
-	{http.MethodGet, "/api/oauth/lark"}:                   auditSecurity("lark_login", "user", auditOAuth),
-	{http.MethodGet, "/api/oauth/wechat"}:                 auditSecurity("wechat_login", "user", auditWeChatLogin),
-	{http.MethodGet, "/api/user/logout"}:                  auditSecurity("logout", "user", nil),
-	{http.MethodPut, "/api/user/self"}:                    auditSecurity("account_update", "user", auditSelfUpdate),
-	{http.MethodDelete, "/api/user/self"}:                 auditSecurity("account_delete", "user", nil),
-	{http.MethodPost, "/api/user/reset"}:                  auditSecurity("password_reset", "user", auditResetPassword),
-	{http.MethodGet, "/api/oauth/email/bind"}:             auditSecurity("email_bind", "user", nil),
-	{http.MethodGet, "/api/oauth/wechat/bind"}:            auditSecurity("wechat_bind", "user", nil),
-	{http.MethodPost, "/api/token/"}:                      auditSecurity("api_key_create", "api_key", auditAPIKeyCreate),
-	{http.MethodPut, "/api/token/"}:                       auditSecurity("api_key_update", "api_key", auditAPIKeyUpdate),
-	{http.MethodDelete, "/api/token/:id"}:                 auditSecurity("api_key_revoke", "api_key", auditPathID),
-	{http.MethodPost, "/api/user/system_tokens"}:          auditSecurity("system_token_create", "system_token", auditSystemTokenCreate),
-	{http.MethodDelete, "/api/user/system_tokens/:id"}:    auditSecurity("system_token_revoke", "system_token", nil),
-	{http.MethodGet, "/api/user/token"}:                   auditSecurity("system_token_rotate", "system_token", nil),
-	{http.MethodPost, "/api/user/"}:                       auditOperation("user_create", "user", auditUserCreate),
-	{http.MethodPut, "/api/user/"}:                        auditOperation("user_update", "user", auditUserUpdate),
-	{http.MethodDelete, "/api/user/:id"}:                  auditOperation("user_delete", "user", auditUserDelete),
-	{http.MethodPost, "/api/user/manage"}:                 auditOperation("user_manage", "user", auditUserManage),
-	{http.MethodPost, "/api/topup"}:                       auditOperation("user_quota_topup", "user", auditAdminTopUp),
-	{http.MethodPost, "/api/channel/"}:                    auditOperation("channel_create", "channel", auditChannelCreate),
-	{http.MethodPut, "/api/channel/"}:                     auditOperation("channel_update", "channel", auditChannelUpdate),
-	{http.MethodDelete, "/api/channel/:id"}:               auditOperation("channel_delete", "channel", auditPathID),
-	{http.MethodDelete, "/api/channel/disabled"}:          auditOperation("channel_delete_disabled", "channel", auditAffectedCount),
-	{http.MethodGet, "/api/channel/test"}:                 auditOperation("channel_test", "channel", nil),
-	{http.MethodGet, "/api/channel/test/:id"}:             auditOperation("channel_test", "channel", auditPathID),
-	{http.MethodGet, "/api/channel/update_balance/:id"}:   auditOperation("channel_balance_refresh", "channel", auditPathID),
-	{http.MethodPost, "/api/model/channels/:id/test"}:     auditOperation("model_test", "channel", auditPathID),
-	{http.MethodPost, "/api/model/channels/:id/models"}:   auditOperation("model_import", "channel", auditPathID),
-	{http.MethodPut, "/api/model/channels/:id/models"}:    auditOperation("model_update", "channel", auditPathID),
-	{http.MethodDelete, "/api/model/channels/:id/models"}: auditOperation("model_delete", "channel", auditPathID),
-	{http.MethodPost, "/api/model/groups"}:                auditOperation("model_group_create", "model_group", auditModelGroupCreate),
-	{http.MethodPut, "/api/model/groups/:id"}:             auditOperation("model_group_update", "model_group", auditPathID),
-	{http.MethodDelete, "/api/model/groups/:id"}:          auditOperation("model_group_delete", "model_group", auditPathID),
-	{http.MethodPut, "/api/option/model_prices"}:          auditRootOperation("model_price_update", "model_price", auditModelPrice),
-	{http.MethodPut, "/api/option/"}:                      auditRootOperation("system_setting_update", "system_setting", auditSystemOption),
-	{http.MethodPost, "/api/redemption/"}:                 auditOperation("redemption_create", "redemption", auditRedemptionCreate),
-	{http.MethodPut, "/api/redemption/"}:                  auditOperation("redemption_update", "redemption", auditRedemptionUpdate),
-	{http.MethodDelete, "/api/redemption/:id"}:            auditOperation("redemption_delete", "redemption", auditPathID),
-	{http.MethodPost, "/api/user/topup"}:                  auditOperation("redemption_redeem", "redemption", auditRedemptionUse),
-	{http.MethodDelete, "/api/log/"}:                      auditRootOperation("usage_logs_delete", "usage_log", auditUsageCleanup),
-	{http.MethodPut, "/api/log/retention"}:                auditRootOperation("log_retention_update", "log_retention", auditRetentionUpdate),
+	{http.MethodPost, "/api/user/login"}:                        auditSecurity("password_login", "user", auditPasswordLogin),
+	{http.MethodPost, "/api/oauth/github"}:                      auditSecurity("github_login", "user", auditOAuth),
+	{http.MethodPost, "/api/oauth/google"}:                      auditSecurity("google_login", "user", auditOAuth),
+	{http.MethodGet, "/api/user/logout"}:                        auditSecurity("logout", "user", nil),
+	{http.MethodPut, "/api/user/self"}:                          auditSecurity("account_update", "user", auditSelfUpdate),
+	{http.MethodDelete, "/api/user/self"}:                       auditSecurity("account_delete", "user", nil),
+	{http.MethodPost, "/api/user/reset"}:                        auditSecurity("password_reset", "user", auditResetPassword),
+	{http.MethodGet, "/api/oauth/email/bind"}:                   auditSecurity("email_bind", "user", nil),
+	{http.MethodPost, "/api/token/"}:                            auditSecurity("api_key_create", "api_key", auditAPIKeyCreate),
+	{http.MethodPut, "/api/token/"}:                             auditSecurity("api_key_update", "api_key", auditAPIKeyUpdate),
+	{http.MethodDelete, "/api/token/:id"}:                       auditSecurity("api_key_revoke", "api_key", auditPathID),
+	{http.MethodPost, "/api/user/system_tokens"}:                auditSecurity("system_token_create", "system_token", auditSystemTokenCreate),
+	{http.MethodDelete, "/api/user/system_tokens/:id"}:          auditSecurity("system_token_revoke", "system_token", nil),
+	{http.MethodPost, "/api/user/topup"}:                        auditOperation("redemption_redeem", "redemption", auditRedemptionUse),
+	{http.MethodPost, "/api/admin/user/"}:                       auditOperation("user_create", "user", auditUserCreate),
+	{http.MethodPut, "/api/admin/user/"}:                        auditOperation("user_update", "user", auditUserUpdate),
+	{http.MethodDelete, "/api/admin/user/:id"}:                  auditOperation("user_delete", "user", auditUserDelete),
+	{http.MethodPost, "/api/admin/user/manage"}:                 auditOperation("user_manage", "user", auditUserManage),
+	{http.MethodPost, "/api/admin/topup"}:                       auditOperation("user_quota_topup", "user", auditAdminTopUp),
+	{http.MethodPost, "/api/admin/channel/"}:                    auditOperation("channel_create", "channel", auditChannelCreate),
+	{http.MethodPut, "/api/admin/channel/"}:                     auditOperation("channel_update", "channel", auditChannelUpdate),
+	{http.MethodDelete, "/api/admin/channel/:id"}:               auditOperation("channel_delete", "channel", auditPathID),
+	{http.MethodDelete, "/api/admin/channel/disabled"}:          auditOperation("channel_delete_disabled", "channel", auditAffectedCount),
+	{http.MethodGet, "/api/admin/channel/test"}:                 auditOperation("channel_test", "channel", nil),
+	{http.MethodGet, "/api/admin/channel/test/:id"}:             auditOperation("channel_test", "channel", auditPathID),
+	{http.MethodGet, "/api/admin/channel/update_balance/:id"}:   auditOperation("channel_balance_refresh", "channel", auditPathID),
+	{http.MethodPost, "/api/admin/model/channels/:id/test"}:     auditOperation("model_test", "channel", auditPathID),
+	{http.MethodPost, "/api/admin/model/channels/:id/models"}:   auditOperation("model_import", "channel", auditPathID),
+	{http.MethodPut, "/api/admin/model/channels/:id/models"}:    auditOperation("model_update", "channel", auditPathID),
+	{http.MethodDelete, "/api/admin/model/channels/:id/models"}: auditOperation("model_delete", "channel", auditPathID),
+	{http.MethodPost, "/api/admin/model/groups"}:                auditOperation("model_group_create", "model_group", auditModelGroupCreate),
+	{http.MethodPut, "/api/admin/model/groups/:id"}:             auditOperation("model_group_update", "model_group", auditPathID),
+	{http.MethodDelete, "/api/admin/model/groups/:id"}:          auditOperation("model_group_delete", "model_group", auditPathID),
+	{http.MethodPut, "/api/admin/option/model_prices"}:          auditRootOperation("model_price_update", "model_price", auditModelPrice),
+	{http.MethodPut, "/api/admin/option/"}:                      auditRootOperation("system_setting_update", "system_setting", auditSystemOption),
+	{http.MethodPost, "/api/admin/redemption/"}:                 auditOperation("redemption_create", "redemption", auditRedemptionCreate),
+	{http.MethodPut, "/api/admin/redemption/"}:                  auditOperation("redemption_update", "redemption", auditRedemptionUpdate),
+	{http.MethodDelete, "/api/admin/redemption/:id"}:            auditOperation("redemption_delete", "redemption", auditPathID),
+	{http.MethodDelete, "/api/admin/log/"}:                      auditRootOperation("usage_logs_delete", "usage_log", auditUsageCleanup),
+	{http.MethodPut, "/api/admin/log/retention"}:                auditRootOperation("log_retention_update", "log_retention", auditRetentionUpdate),
 }
 
 func auditPasswordLogin(c *gin.Context, event *auditObservation) {
@@ -108,14 +104,6 @@ func auditPasswordLogin(c *gin.Context, event *auditObservation) {
 }
 
 func auditOAuth(_ *gin.Context, event *auditObservation) {
-	if event.session.id > 0 {
-		event.log.Action = strings.TrimSuffix(event.log.Action, "_login") + "_bind"
-		return
-	}
-	event.actorSource = auditLogin
-}
-
-func auditWeChatLogin(_ *gin.Context, event *auditObservation) {
 	event.actorSource = auditLogin
 }
 
@@ -128,8 +116,8 @@ func auditResetPassword(c *gin.Context, event *auditObservation) {
 			if input.Email == "" || model.DB == nil {
 				return
 			}
-			// Password reset can affect duplicate legacy email addresses. Only
-			// attribute it to an account if the email identifies a single user.
+			// The email column is not unique, so a reset can match several accounts.
+			// Only attribute it to an account if the email identifies a single user.
 			var users []model.User
 			if err := auditReadDB(c).Select("id", "username", "role").Where("email = ?", input.Email).Limit(2).Find(&users).Error; err != nil || len(users) > 1 {
 				event.log.RootOnly = true
@@ -149,7 +137,7 @@ func (changed *auditPasswordChange) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	if value != nil {
-		*changed = *value != "" && *value != "$I_LOVE_U" // UpdateSelf/UpdateUser sentinel
+		*changed = *value != ""
 	}
 	return nil
 }
@@ -332,14 +320,13 @@ func auditAdminTopUp(c *gin.Context, event *auditObservation) {
 func auditChannelCreate(c *gin.Context, event *auditObservation) {
 	probeAuditBody(c, func(input struct {
 		Type     *int   `json:"type"`
-		Config   string `json:"config"`
 		Group    string `json:"group"`
 		Priority *int64 `json:"priority"`
 		Weight   *uint  `json:"weight"`
 	}) {
 		event.log.After = &model.AuditSnapshot{
-			ChannelType: input.Type, AllowFast: auditFastFlag(input.Config),
-			Group: auditLabel(input.Group), Priority: input.Priority, Weight: input.Weight,
+			ChannelType: input.Type, Group: auditLabel(input.Group),
+			Priority: input.Priority, Weight: input.Weight,
 		}
 	})
 }
@@ -538,23 +525,13 @@ func auditTokenSnapshot(c *gin.Context, id int) *model.AuditSnapshot {
 
 func auditChannelSnapshot(c *gin.Context, id int) *model.AuditSnapshot {
 	var channel model.Channel
-	if model.DB == nil || auditReadDB(c).Select("type", "status", "group", "weight", "priority", "config").Take(&channel, id).Error != nil {
+	if model.DB == nil || auditReadDB(c).Select("type", "status", "group", "weight", "priority").Take(&channel, id).Error != nil {
 		return nil
 	}
 	return &model.AuditSnapshot{
 		ChannelType: &channel.Type, Status: &channel.Status, Group: auditLabel(channel.Group),
-		Weight: channel.Weight, Priority: channel.Priority, AllowFast: auditFastFlag(channel.Config),
+		Weight: channel.Weight, Priority: channel.Priority,
 	}
-}
-
-func auditFastFlag(config string) *bool {
-	var snapshot struct {
-		AllowFast bool `json:"allow_fast"`
-	}
-	if config != "" && json.Unmarshal([]byte(config), &snapshot) != nil {
-		return nil
-	}
-	return &snapshot.AllowFast
 }
 
 func auditRedemptionSnapshot(c *gin.Context, id int) *model.AuditSnapshot {
@@ -591,7 +568,7 @@ const (
 func auditOptionType(key string) auditOptionKind {
 	switch key {
 	case "PasswordLoginEnabled", "PasswordRegisterEnabled", "EmailVerificationEnabled", "GitHubOAuthEnabled",
-		"OidcEnabled", "WeChatAuthEnabled", "TurnstileCheckEnabled", "RegisterEnabled", "AutomaticDisableChannelEnabled",
+		"GoogleOAuthEnabled", "TurnstileCheckEnabled", "RegisterEnabled", "AutomaticDisableChannelEnabled",
 		"AutomaticEnableChannelEnabled", "ApproximateTokenEnabled", "LogConsumeEnabled", "DisplayTokenStatEnabled",
 		"EmailDomainRestrictionEnabled":
 		return auditBooleanOption
@@ -603,9 +580,8 @@ func auditOptionType(key string) auditOptionKind {
 		return auditNumberOption
 	case config.DisplayCurrencyOption, model.LogRetentionOption, "EmailDomainWhitelist", "SMTPServer", "SMTPFrom", "SMTPAccount", "SMTPToken",
 		"Notice", "About", "HomePageContent", "Footer", "SystemName", "Logo", "ServerAddress", "GitHubClientId",
-		"GitHubClientSecret", "LarkClientId", "LarkClientSecret", "OidcClientId", "OidcClientSecret", "OidcWellKnown",
-		"OidcAuthorizationEndpoint", "OidcTokenEndpoint", "OidcUserinfoEndpoint", "WeChatServerAddress", "WeChatServerToken",
-		"WeChatAccountQRCodeImageURL", "MessagePusherAddress", "MessagePusherToken", "TurnstileSiteKey", "TurnstileSecretKey",
+		"GitHubClientSecret", "GoogleClientId", "GoogleClientSecret",
+		"MessagePusherAddress", "MessagePusherToken", "TurnstileSiteKey", "TurnstileSecretKey",
 		"GroupRatio", "TopUpLink", "ChatLink":
 		return auditOptionNameOnly
 	default:

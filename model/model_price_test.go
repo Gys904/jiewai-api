@@ -19,11 +19,11 @@ func TestContextPriceTiersMergeAndVersion(t *testing.T) {
 	const name = "context-model"
 	db := newModelPriceTestDB(t, Channel{Type: channeltype.OpenAI, Models: name})
 	key := modelPriceKey(name, channeltype.OpenAI)
-	legacyKey := modelPriceKey("legacy-fixed", channeltype.OpenAI)
-	const legacyBase = `{"input_price":2,"output_price":3,"cache":{"read_price":1},"fast":{"input_price":4,"cache":{"read_price":0}}}`
-	const legacyFixed = `{"request_price":0}`
-	legacy := fmt.Sprintf(`{%q:%s,%q:%s}`, key, legacyBase, legacyKey, legacyFixed)
-	if err := db.Create(&Option{Key: modelTokenPricesOption, Value: legacy}).Error; err != nil {
+	fixedKey := modelPriceKey("fixed-price", channeltype.OpenAI)
+	const baseRates = `{"input_price":2,"output_price":3,"cache":{"read_price":1},"fast":{"input_price":4,"cache":{"read_price":0}}}`
+	const fixedRates = `{"request_price":0}`
+	prices := fmt.Sprintf(`{%q:%s,%q:%s}`, key, baseRates, fixedKey, fixedRates)
+	if err := db.Create(&Option{Key: modelPricesOption, Value: prices}).Error; err != nil {
 		t.Fatal(err)
 	}
 	put := func(prices ModelPriceRates, version string) ModelPrice {
@@ -40,16 +40,16 @@ func TestContextPriceTiersMergeAndVersion(t *testing.T) {
 		{MinInputTokens: 100, InputPrice: &zero, Cache: &CachePrices{WritePrice: &one}, Fast: &FastPrices{OutputPrice: &zero, Cache: &CachePrices{LongWritePrice: &two}}},
 		{MinInputTokens: maxContextInputTokens, OutputPrice: &three},
 	}
-	legacyVersion := fmt.Sprintf("%x", sha256.Sum256([]byte(legacyBase)))
-	added := put(ModelPriceRates{ContextTiers: tiers}, legacyVersion)
-	if !added.SupportsContextPricing || added.Version == legacyVersion || !reflect.DeepEqual(added.ContextTiers, tiers) {
+	baseVersion := fmt.Sprintf("%x", sha256.Sum256([]byte(baseRates)))
+	added := put(ModelPriceRates{ContextTiers: tiers}, baseVersion)
+	if !added.SupportsContextPricing || added.Version == baseVersion || !reflect.DeepEqual(added.ContextTiers, tiers) {
 		t.Fatalf("interval-only save lost tier data or version: %+v", added)
 	}
-	if got := (ModelPriceRates{TokenPrices: added.TokenPrices}).Version(); got != legacyVersion {
-		t.Fatalf("interval-only save changed the legacy token prices: %+v", added.TokenPrices)
+	if got := (ModelPriceRates{TokenPrices: added.TokenPrices}).Version(); got != baseVersion {
+		t.Fatalf("interval-only save changed the base token prices: %+v", added.TokenPrices)
 	}
 	stale := ModelPrice{ModelName: name, ChannelType: channeltype.OpenAI, ModelPriceRates: ModelPriceRates{ImagePrice: &zero}}
-	if _, err := updateModelPrice(db, stale, &legacyVersion, 0); !errors.Is(err, ErrModelPriceChanged) {
+	if _, err := updateModelPrice(db, stale, &baseVersion, 0); !errors.Is(err, ErrModelPriceChanged) {
 		t.Fatalf("stale media edit returned %v, want version conflict", err)
 	}
 
@@ -80,8 +80,8 @@ func TestContextPriceTiersMergeAndVersion(t *testing.T) {
 	if live, ok := GetModelPriceRates(name, channeltype.OpenAI); !ok || !reflect.DeepEqual(live, stored[key]) {
 		t.Fatalf("published pricing = %+v, want %+v", live, stored[key])
 	}
-	if got, want := stored[legacyKey].Version(), fmt.Sprintf("%x", sha256.Sum256([]byte(legacyFixed))); got != want {
-		t.Fatalf("the unrelated legacy price version is %q, want %q", got, want)
+	if got, want := stored[fixedKey].Version(), fmt.Sprintf("%x", sha256.Sum256([]byte(fixedRates))); got != want {
+		t.Fatalf("the unrelated fixed price version is %q, want %q", got, want)
 	}
 
 	cleared := put(ModelPriceRates{ContextTiers: []ContextPriceTier{}}, replaced.Version)

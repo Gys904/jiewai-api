@@ -9,9 +9,6 @@ export const updateProfile = (changes: ProfileChanges & { password?: string }) =
 export const bindEmail = (email: string, code: string) =>
   request('/api/oauth/email/bind', { query: { email, code } })
 
-export const bindWeChat = (code: string) =>
-  request('/api/oauth/wechat/bind', { query: { code } })
-
 export const getInviteCode = () => request<string>('/api/user/aff')
 
 export interface SystemToken {
@@ -27,7 +24,7 @@ function isSystemToken(value: unknown): value is SystemToken {
   return 'id' in value && typeof value.id === 'string' && value.id.length > 0 &&
     'token' in value && typeof value.token === 'string' && value.token.length > 0 &&
     'created_time' in value && typeof value.created_time === 'number' &&
-    Number.isSafeInteger(value.created_time) && value.created_time >= 0
+    Number.isSafeInteger(value.created_time) && value.created_time > 0
 }
 
 export async function listSystemTokens(signal?: AbortSignal): Promise<SystemToken[]> {

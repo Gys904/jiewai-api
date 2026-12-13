@@ -1,37 +1,131 @@
 export interface SystemRelease {
   tag: string
   body: string
-  publishedAt: number
+  published_at: number
   prerelease: boolean
 }
 
-const releaseStages = ['alpha', 'beta', 'rc', '', 'patch']
+export const releaseStatuses = ['newer', 'current', 'unchecked', 'unavailable'] as const
 
-function versionParts(value?: string) {
-  const tag = value?.trim()
-  if (!tag || tag.length > 128) return null
-  const parsed = /^v?(\d+(?:\.\d+){2,})(?:-(alpha|beta|rc|patch)(?:\.?([0-9]+))?(?:-i18nfix\.(\d+))?)?(?:\+[a-z0-9.-]+)?$/i.exec(tag)
-  if (!parsed) return null
-  const [, version, stage = '', sequence = '0', revision] = parsed
-  if (revision && stage.toLowerCase() !== 'rc') return null
-  const numbers = version.split('.').map((part) => BigInt(part))
-  if (numbers.every((part) => part === 0n)) return null
-  return { numbers, suffix: [BigInt(releaseStages.indexOf(stage.toLowerCase())), BigInt(sequence), BigInt(revision ?? '0')] }
+export interface SystemReleaseSummary {
+  current_version: string
+  published: SystemRelease | null
+  checked_at: number
+  release_status: (typeof releaseStatuses)[number]
 }
 
-export function compareSystemVersions(left?: string, right?: string) {
-  const a = versionParts(left)
-  const b = versionParts(right)
-  if (!a || !b) return null
+const upgradeStatuses = ['downloading', 'restarting', 'verifying', 'succeeded', 'failed', 'rolled_back'] as const
 
-  for (const [first, second] of [[a.numbers, b.numbers], [a.suffix, b.suffix]]) {
-    for (let index = 0; index < Math.max(first.length, second.length); index++) {
-      const x = first[index] ?? 0n
-      const y = second[index] ?? 0n
-      if (x !== y) return x < y ? -1 : 1
-    }
+export interface SystemUpgradeJob {
+  id: string
+  from_version: string
+  target_version: string
+  status: (typeof upgradeStatuses)[number]
+  error?: string
+  updated_at: number
+}
+
+export interface SystemUpgradeData extends SystemReleaseSummary {
+  enabled: boolean
+  available_version?: string
+  job?: SystemUpgradeJob | null
+  unavailable_reason?: string
+}
+
+export interface UpgradeSelection {
+  from: string
+  target: string
+  previousJobId: string
+}
+
+export interface SystemUpgradeSubmission {
+  version: string
+  request_id: string
+  previous_job_id: string
+}
+
+export interface UpgradeTracking extends SystemUpgradeSubmission {
+  reloaded?: boolean
+}
+
+export function validUpgradeJob(job: SystemUpgradeJob) {
+  return typeof job.id === 'string' && job.id.length > 0 &&
+    typeof job.from_version === 'string' && job.from_version.length > 0 &&
+    typeof job.target_version === 'string' && job.target_version.length > 0 &&
+    upgradeStatuses.includes(job.status) && Number.isFinite(job.updated_at) &&
+    (job.error === undefined || typeof job.error === 'string')
+}
+
+export function isActiveUpgradeJob(job?: SystemUpgradeJob | null) {
+  return job?.status === 'downloading' || job?.status === 'restarting' || job?.status === 'verifying'
+}
+
+export function matchesUpgradeJob(job: SystemUpgradeJob | null | undefined, expected: SystemUpgradeSubmission): job is SystemUpgradeJob {
+  return !!job && job.id === expected.request_id && job.target_version === expected.version
+}
+
+export function getUpgradeOutcome(data: SystemUpgradeData, expected?: SystemUpgradeSubmission) {
+  if (!expected) return 'unknown'
+  // A last-known job can be included while the server cannot verify its state.
+  if (data.unavailable_reason === 'state_unavailable') return 'state_unavailable'
+  const { job, current_version } = data
+  if (!matchesUpgradeJob(job, expected)) return 'unknown'
+  if (job.status === 'succeeded') return current_version === expected.version ? 'succeeded' : 'version_mismatch'
+  if (job.status === 'failed' || job.status === 'rolled_back') return job.status
+  return isActiveUpgradeJob(job) ? 'active' : 'unknown'
+}
+
+// Only the explicitly checked install target counts. Published releases and
+// historical terminal jobs are independent of this selection.
+export function getCheckedUpgradeSelection(data: SystemUpgradeData): UpgradeSelection | undefined {
+  if (data.enabled && data.current_version && data.available_version && !data.unavailable_reason && !isActiveUpgradeJob(data.job)) {
+    return { from: data.current_version, target: data.available_version, previousJobId: data.job?.id ?? '' }
   }
-  return 0
+}
+
+export function isRetryableUpgradeStatus(status?: number) {
+  // A disconnect, timeout, or unexpected response from a restarting service is not a job result.
+  return status === undefined || (status >= 200 && status < 300) || status === 408 || status === 429 || status >= 500
+}
+
+export function readUpgradeTracking(key: string): UpgradeTracking | undefined {
+  try {
+    const saved = sessionStorage.getItem(key)
+    if (!saved) return
+    const tracking = JSON.parse(saved) as UpgradeTracking | null
+    if (tracking && typeof tracking.request_id === 'string' && tracking.request_id.length === 32 && !/[^0-9a-f]/.test(tracking.request_id) &&
+      typeof tracking.version === 'string' && tracking.version && typeof tracking.previous_job_id === 'string' &&
+      (tracking.reloaded === undefined || typeof tracking.reloaded === 'boolean')) return tracking
+  } catch {
+    // A bad or unavailable local record must never make us adopt the server's latest job.
+  }
+}
+
+export function writeUpgradeTracking(key: string, tracking?: UpgradeTracking) {
+  try {
+    if (tracking) sessionStorage.setItem(key, JSON.stringify(tracking))
+    else sessionStorage.removeItem(key)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function beginUpgradeTracking(key: string, selection: UpgradeSelection): UpgradeTracking | undefined {
+  try {
+    const bytes = crypto.getRandomValues(new Uint8Array(16))
+    const request_id = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+    const tracking = { version: selection.target, request_id, previous_job_id: selection.previousJobId }
+    if (writeUpgradeTracking(key, tracking)) return tracking
+  } catch {
+    // Do not submit an upgrade that this browser cannot identify after losing its response.
+  }
+}
+
+export function getUpgradeReloadTracking(data: SystemUpgradeData, tracking: UpgradeTracking, frontendVersion?: string): UpgradeTracking | undefined {
+  if (frontendVersion && frontendVersion !== data.current_version && !tracking.reloaded && getUpgradeOutcome(data, tracking) === 'succeeded') {
+    return { ...tracking, reloaded: true }
+  }
 }
 
 export function normalizeUpdateRepository(value: unknown): string | null {
@@ -39,39 +133,4 @@ export function normalizeUpdateRepository(value: unknown): string | null {
   const repository = value.trim()
   if (!/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(repository) || /\/\.{1,2}$/.test(repository)) return null
   return repository.toLowerCase()
-}
-
-export function selectLatestRelease(payload: unknown): SystemRelease | null {
-  if (!Array.isArray(payload)) throw new Error('检查更新失败，请稍后重试。')
-  let latest: SystemRelease | null = null
-  let valid = payload.length === 0
-  for (const item of payload) {
-    if (!item || typeof item !== 'object') continue
-    const { tag_name, draft, prerelease, published_at, body } = item
-    if (typeof tag_name !== 'string' || typeof draft !== 'boolean' || typeof prerelease !== 'boolean') continue
-    valid = true
-    if (draft || !versionParts(tag_name)) continue
-    if (latest && compareSystemVersions(tag_name, latest.tag) !== 1) continue
-    const published = typeof published_at === 'string' ? Date.parse(published_at) : NaN
-    latest = {
-      tag: tag_name.trim(),
-      body: typeof body === 'string' ? body : '',
-      publishedAt: Number.isFinite(published) ? published / 1000 : 0,
-      prerelease,
-    }
-  }
-  if (!valid) throw new Error('检查更新失败，请稍后重试。')
-  return latest
-}
-
-export async function fetchLatestSystemRelease(repository: string, signal: AbortSignal) {
-  const response = await fetch(`https://api.github.com/repos/${repository}/releases?per_page=100`, {
-    credentials: 'omit',
-    referrerPolicy: 'no-referrer',
-    headers: { Accept: 'application/vnd.github+json' },
-    signal,
-  })
-  if (response.status === 403 || response.status === 429) throw new Error('GitHub 查询次数已达上限，请稍后重试。')
-  if (!response.ok) throw new Error('检查更新失败，请稍后重试。')
-  return selectLatestRelease(await response.json())
 }

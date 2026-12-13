@@ -2,7 +2,7 @@ name: Jiewai API release assets
 
 on:
   release:
-    types: [published, edited]
+    types: [published]
 
 permissions:
   contents: read
@@ -10,19 +10,23 @@ permissions:
 concurrency:
   group: jiewai-release-assets-${{ github.event.release.tag_name }}
 
+env:
+  RELEASE_TAG: ${{ github.event.release.tag_name }}
+  RELEASE_ID: ${{ github.event.release.id }}
+  RELEASE_ASSET_RECOVERY: >-
+    In the original release workflow run, re-run only the upload job (or use
+    Re-run failed jobs if build succeeded) to replay its exact build artifact.
+    Do not re-run all jobs or overwrite uploaded assets. If that artifact
+    expired, recover the exact original files from a trusted archive or leave
+    this release incomplete and use a subsequent stable release.
+
 jobs:
   build:
-    if: >-
-      ${{ !github.event.release.draft && !github.event.release.prerelease &&
-          (github.event.action == 'published' ||
-           !contains(github.event.release.assets.*.name, 'jiewai-api-linux-amd64') ||
-           !contains(github.event.release.assets.*.name, 'jiewai-api-linux-amd64.sha256')) }}
+    if: ${{ !github.event.release.draft && !github.event.release.prerelease }}
     runs-on: ubuntu-latest
-    env:
-      RELEASE_TAG: ${{ github.event.release.tag_name }}
-      ARTIFACT_NAME: jiewai-update-linux-amd64-${{ github.run_attempt }}
     outputs:
-      artifact-name: ${{ env.ARTIFACT_NAME }}
+      artifact-id: ${{ steps.artifact.outputs.artifact-id }}
+      artifact-attempt: ${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,6 +45,23 @@ jobs:
             exit 1
           fi
 
+      - name: Refuse to rebuild assets for a partially uploaded release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          existing=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" |
+            jq -r --arg tag "$RELEASE_TAG" --arg id "$RELEASE_ID" --arg name jiewai-api-linux-amd64 '
+              if .tag_name == $tag and (.id | tostring) == $id and .draft == false and .prerelease == false and
+                (.published_at | type == "string" and length > 0) and (.assets | type == "array")
+              then any(.assets[]; .name == $name or .name == ($name + ".sha256") or .name == ($name + ".manifest.json"))
+              else error("Expected the original published stable release") end
+            ')
+          if [[ "$existing" != false ]]; then
+            printf 'This release already has update assets; a new build cannot complete that upload.\n%s\n' "$RELEASE_ASSET_RECOVERY" >&2
+            exit 1
+          fi
+
       - uses: docker/setup-buildx-action@v3
 
       - name: Export the Linux amd64 executable
@@ -51,32 +72,40 @@ jobs:
           target: update-package
           outputs: type=local,dest=${{ runner.temp }}/jiewai-update
 
-      - name: Verify the executable and write its checksum
+      - name: Verify the executable and generate the installation manifest
         working-directory: ${{ runner.temp }}/jiewai-update
         shell: bash
         run: |
-          version=$(./jiewai-api-linux-amd64 --version)
+          asset=jiewai-api-linux-amd64
+          version=$(./"$asset" --version)
           if [[ "$version" != "$RELEASE_TAG" ]]; then
             printf 'Executable version does not match release tag %s\n' "$RELEASE_TAG" >&2
             exit 1
           fi
-          if ! ./jiewai-api-linux-amd64 --self-update-info |
-            jq -e -s --arg version "$RELEASE_TAG" '
-              length == 1 and (.[0] |
-                type == "object" and .version == $version and
-                (.compatibility | type == "number" and . > 0 and . == floor))
-            ' >/dev/null; then
-            printf 'Self-update metadata must report version %s and a positive compatibility integer\n' "$RELEASE_TAG" >&2
+          size=$(stat -c %s "$asset")
+          if (( size <= 0 || size > 256 * 1024 * 1024 )); then
+            printf 'Executable size is outside the supported range\n' >&2
             exit 1
           fi
-          sha256sum jiewai-api-linux-amd64 > jiewai-api-linux-amd64.sha256
+          sha256sum "$asset" > "$asset.sha256"
+          read -r sha256 _ < "$asset.sha256"
+          ./"$asset" --self-update-info |
+            jq -ecs --arg version "$RELEASE_TAG" --arg asset "$asset" --arg sha256 "$sha256" --argjson size "$size" '
+              if length == 1 and (.[0] | type == "object" and .version == $version and
+                (.compatibility | type == "number" and . >= 5 and . == floor))
+              then .[0] | {version, platform: "linux/amd64", compatibility, asset: $asset, size: $size, sha256: $sha256}
+              else error("Executable does not report the release version and a supported manifest compatibility epoch")
+              end
+            ' > "$asset.manifest.json"
 
       - uses: actions/upload-artifact@v4
+        id: artifact
         with:
-          name: ${{ env.ARTIFACT_NAME }}
+          name: jiewai-update-linux-amd64-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/jiewai-update/jiewai-api-linux-amd64
             ${{ runner.temp }}/jiewai-update/jiewai-api-linux-amd64.sha256
+            ${{ runner.temp }}/jiewai-update/jiewai-api-linux-amd64.manifest.json
           if-no-files-found: error
 
   upload:
@@ -84,35 +113,160 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}
+      ARTIFACT_ATTEMPT: ${{ needs.build.outputs.artifact-attempt }}
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: ${{ needs.build.outputs.artifact-name }}
-          path: ${{ runner.temp }}/jiewai-update
+      - name: Require the successful build's artifact identity
+        shell: bash
+        run: |
+          if [[ ! "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ || ! "$ARTIFACT_ATTEMPT" =~ ^[1-9][0-9]*$ ]]; then
+            printf 'Missing the original build artifact identity.\n%s\n' "$RELEASE_ASSET_RECOVERY" >&2
+            exit 1
+          fi
 
-      - name: Attach the update assets to the published release
-        working-directory: ${{ runner.temp }}/jiewai-update
+      # A successful build retains its outputs when only upload is retried.
+      - uses: actions/download-artifact@v4
+        id: artifact
+        with:
+          artifact-ids: ${{ env.ARTIFACT_ID }}
+          path: ${{ runner.temp }}/jiewai-update
+          merge-multiple: true
+
+      - name: Explain recovery if the original artifact could not be downloaded
+        if: ${{ failure() && steps.artifact.outcome == 'failure' }}
+        shell: bash
+        run: printf '%s\n' "$RELEASE_ASSET_RECOVERY" >&2
+
+      - name: Attach the original update assets to the published release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          ARTIFACT_DIR: ${{ runner.temp }}/jiewai-update
         run: |
-          sha256sum --check jiewai-api-linux-amd64.sha256
-          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")
-          assets_to_upload=()
-          for asset in jiewai-api-linux-amd64 jiewai-api-linux-amd64.sha256; do
-            digest=$(jq -r --arg name "$asset" \
-              '.assets[] | select(.name == $name) | if .state == "uploaded" then .digest else null end' <<< "$release")
-            if [[ -z "$digest" ]]; then
-              assets_to_upload+=("$asset")
-              continue
-            fi
-            checksum=$(sha256sum "$asset")
-            if [[ "$digest" != "sha256:${checksum%% *}" ]]; then
-              printf 'Release asset %s already exists without the expected uploaded content\n' "$asset" >&2
+          if ! cd "$ARTIFACT_DIR"; then
+            printf 'Original build artifact is unavailable.\n%s\n' "$RELEASE_ASSET_RECOVERY" >&2
+            exit 1
+          fi
+          binary=jiewai-api-linux-amd64
+          checksum="$binary.sha256"
+          manifest="$binary.manifest.json"
+          names=("$binary" "$checksum" "$manifest")
+          sizes=()
+          digests=()
+          for i in "${!names[@]}"; do
+            name=${names[i]}
+            if [[ ! -f "$name" || -L "$name" ]]; then
+              printf 'Original build artifact is missing the regular file %s.\n%s\n' "$name" "$RELEASE_ASSET_RECOVERY" >&2
               exit 1
             fi
+            size=$(stat -c %s "$name")
+            limit=4096
+            if (( i == 0 )); then limit=$((256 * 1024 * 1024)); fi
+            if (( size <= 0 || size > limit )); then
+              printf 'Build artifact file size is outside the supported range: %s\n' "$name" >&2
+              exit 1
+            fi
+            hash=$(sha256sum "$name")
+            sizes[i]=$size
+            digests[i]="sha256:${hash%% *}"
           done
-          if (( ${#assets_to_upload[@]} )); then
-            gh release upload "$RELEASE_TAG" "${assets_to_upload[@]}" --repo "$GITHUB_REPOSITORY"
+          binary_sha256=${digests[0]#sha256:}
+          if ! cmp -s "$checksum" <(printf '%s  %s\n' "$binary_sha256" "$binary"); then
+            printf 'Checksum file does not match the built executable\n' >&2
+            exit 1
           fi
+          if ! jq -es --arg version "$RELEASE_TAG" --arg asset "$binary" --arg sha256 "$binary_sha256" --argjson size "${sizes[0]}" '
+            length == 1 and (.[0] | .version == $version and .platform == "linux/amd64" and
+              .asset == $asset and .size == $size and .sha256 == $sha256 and
+              (.compatibility | type == "number" and . >= 5 and . == floor))
+          ' "$manifest" >/dev/null; then
+            printf 'Installation manifest does not match the built executable\n' >&2
+            exit 1
+          fi
+
+          published_release_assets() {
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" |
+              jq -ec --arg tag "$RELEASE_TAG" --arg id "$RELEASE_ID" '
+                if .tag_name == $tag and (.id | tostring) == $id and .draft == false and .prerelease == false and
+                  (.published_at | type == "string" and length > 0) and (.assets | type == "array")
+                then .assets else error("Expected the original published stable release") end
+              '
+          }
+
+          asset_metadata() {
+            jq -ec --arg name "$1" '
+              map(select(.name == $name)) |
+              if length > 1 then error("Duplicate release asset " + $name) else .[0] // {} end
+            ' <<< "$release_assets"
+          }
+
+          asset_matches() {
+            local index=$2
+            jq -e --argjson size "${sizes[index]}" --arg digest "${digests[index]}" '
+              .state == "uploaded" and .size == $size and .digest == $digest
+            ' <<< "$1" >/dev/null
+          }
+
+          empty_starter_id() {
+            jq -er 'select(.state == "starter" and .size == 0 and (.digest // "") == "" and
+                      (.id | type == "number" and . > 0 and . == floor)) | .id' <<< "$1"
+          }
+
+          asset_conflict() {
+            printf 'Release asset %s does not match this artifact; no existing uploads will be replaced.\n%s\n' "$1" "$RELEASE_ASSET_RECOVERY" >&2
+            exit 1
+          }
+
+          publish_asset() {
+            local index=$1 name remote starter_id
+            name=${names[index]}
+            remote=$(asset_metadata "$name")
+            if asset_matches "$remote" "$index"; then return; fi
+            if [[ "$remote" != '{}' ]]; then
+              # Only an empty GitHub starter from a failed upload may be removed.
+              if ! starter_id=$(empty_starter_id "$remote"); then asset_conflict "$name"; fi
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$starter_id" >/dev/null
+            fi
+            gh release upload "$RELEASE_TAG" "$name" --repo "$GITHUB_REPOSITORY"
+            release_assets=$(published_release_assets)
+            remote=$(asset_metadata "$name")
+            if ! asset_matches "$remote" "$index"; then
+              printf 'GitHub did not confirm the size and SHA-256 of release asset %s\n' "$name" >&2
+              exit 1
+            fi
+          }
+
+          require_binary_and_checksum() {
+            local index remote
+            for index in 0 1; do
+              remote=$(asset_metadata "${names[index]}")
+              if ! asset_matches "$remote" "$index"; then
+                printf 'Cannot publish or accept a manifest without its verified binary and checksum.\n%s\n' "$RELEASE_ASSET_RECOVERY" >&2
+                exit 1
+              fi
+            done
+          }
+
+          # Validate *all* existing assets before any upload, even the ones
+          # that would normally be written later. A fresh build cannot resume
+          # a partial upload, even if some of its files happen to match.
+          release_assets=$(published_release_assets)
+          for i in "${!names[@]}"; do
+            remote=$(asset_metadata "${names[i]}")
+            if [[ "$remote" == '{}' ]]; then continue; fi
+            if [[ "$ARTIFACT_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]]; then
+              printf 'Update assets appeared since build preflight; refusing to upload with a fresh artifact.\n%s\n' "$RELEASE_ASSET_RECOVERY" >&2
+              exit 1
+            fi
+            if ! asset_matches "$remote" "$i" && ! empty_starter_id "$remote" >/dev/null; then
+              asset_conflict "${names[i]}"
+            fi
+          done
+          remote=$(asset_metadata "$manifest")
+          if asset_matches "$remote" 2; then require_binary_and_checksum; fi
+          publish_asset 0
+          publish_asset 1
+          release_assets=$(published_release_assets)
+          require_binary_and_checksum
+          publish_asset 2

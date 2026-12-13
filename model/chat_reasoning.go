@@ -63,7 +63,7 @@ func (r *ChatReasoningRequest) translationFor(channel *Channel, modelName string
 
 func forwardsChatReasoning(channelType int) bool {
 	switch channelType {
-	case channeltype.OpenAI, channeltype.OpenAICompatible, channeltype.Custom, channeltype.Azure, channeltype.GeminiOpenAICompatible:
+	case channeltype.OpenAI, channeltype.OpenAICompatible, channeltype.Azure, channeltype.GeminiOpenAICompatible:
 		return true
 	default:
 		return false

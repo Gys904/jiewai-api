@@ -30,9 +30,7 @@ const ACTION_LABELS: Record<AuditCategory, Readonly<Record<string, string>>> = {
   security: {
     password_login: '密码登录',
     github_login: 'GitHub 登录',
-    oidc_login: 'OIDC 登录',
-    lark_login: '飞书登录',
-    wechat_login: '微信登录',
+    google_login: 'Google 登录',
     logout: '退出登录',
     account_update: '更新账号资料',
     account_delete: '删除账号',
@@ -40,9 +38,7 @@ const ACTION_LABELS: Record<AuditCategory, Readonly<Record<string, string>>> = {
     password_reset: '重置密码',
     email_bind: '绑定邮箱',
     github_bind: '绑定 GitHub',
-    oidc_bind: '绑定 OIDC',
-    lark_bind: '绑定飞书',
-    wechat_bind: '绑定微信',
+    google_bind: '绑定 Google',
     account_status_change: '变更账号状态',
     account_role_change: '变更账号角色',
     api_key_create: '创建 API 密钥',
@@ -51,7 +47,6 @@ const ACTION_LABELS: Record<AuditCategory, Readonly<Record<string, string>>> = {
     api_key_disable: '禁用 API 密钥',
     api_key_revoke: '撤销 API 密钥',
     system_token_create: '创建系统访问令牌',
-    system_token_rotate: '轮换系统访问令牌',
     system_token_revoke: '撤销系统访问令牌',
     system_token_use: '使用系统访问令牌',
   },
@@ -102,7 +97,7 @@ const TARGET_LABELS = new Map([
 
 const SNAPSHOT_LABELS = {
   group: '分组', role: '角色', status: '状态', amount: '金额', amount_delta: '金额变动',
-  channel_type: '渠道类型', allow_fast: '允许 Fast', priority: '优先级', weight: '权重', prices: '模型价格',
+  channel_type: '渠道类型', priority: '优先级', weight: '权重', prices: '模型价格',
   expired_time: '过期时间', unlimited_quota: '无限额度', enabled: '是否启用', integer_value: '整数值',
   number_value: '数值', cutoff: '截止时间', count: '记录数',
 }

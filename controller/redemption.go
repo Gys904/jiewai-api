@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"encoding/json"
 	"net/http"
 	"strconv"
 
@@ -13,11 +12,6 @@ import (
 	"jiewai-api/common/random"
 	"jiewai-api/model"
 )
-
-type redemptionWriteRequest struct {
-	model.Redemption
-	Quota json.RawMessage `json:"quota"`
-}
 
 func GetAllRedemptions(c *gin.Context) {
 	offset, limit, ok := parsePagination(c, false)
@@ -85,8 +79,8 @@ func GetRedemption(c *gin.Context) {
 }
 
 func AddRedemption(c *gin.Context) {
-	var redemption redemptionWriteRequest
-	if err := c.ShouldBindJSON(&redemption); err != nil || redemption.Quota != nil || redemption.Amount <= 0 {
+	var redemption model.Redemption
+	if err := decodeWriteJSON(c.Request, &redemption); err != nil || redemption.Amount <= 0 {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": i18n.Translate(c, "invalid_parameter"),
@@ -161,8 +155,8 @@ func DeleteRedemption(c *gin.Context) {
 
 func UpdateRedemption(c *gin.Context) {
 	statusOnly := c.Query("status_only") != ""
-	var redemption redemptionWriteRequest
-	if err := c.ShouldBindJSON(&redemption); err != nil || redemption.Quota != nil || (!statusOnly && redemption.Amount <= 0) {
+	var redemption model.Redemption
+	if err := decodeWriteJSON(c.Request, &redemption); err != nil || (!statusOnly && redemption.Amount <= 0) {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": i18n.Translate(c, "invalid_parameter"),

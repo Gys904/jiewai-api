@@ -24,6 +24,10 @@ type ModelRequest struct {
 
 func Distribute() func(c *gin.Context) {
 	return func(c *gin.Context) {
+		if c.GetBool(ctxkey.WebChat) {
+			distributeWebChat(c)
+			return
+		}
 		ctx := c.Request.Context()
 		userId := c.GetInt(ctxkey.Id)
 		mode := relaymode.GetByPath(c.Request.URL.Path)
@@ -91,6 +95,38 @@ func Distribute() func(c *gin.Context) {
 	}
 }
 
+func distributeWebChat(c *gin.Context) {
+	if _, hasOverride := c.Get(ctxkey.SpecificChannelId); hasOverride {
+		abortWithMessage(c, http.StatusBadRequest, "站内聊天不支持指定渠道")
+		return
+	}
+	requestModel := c.GetString(ctxkey.RequestModel)
+	if requestModel == "" {
+		abortWithMessage(c, http.StatusBadRequest, "model is required")
+		return
+	}
+	// The session guard supplies the current account group; never fall back to the relay cache.
+	ctx := c.Request.Context()
+	channel, err := model.SelectWebChatChannel(ctx, c.GetString(ctxkey.Group), requestModel, 0)
+	if err != nil {
+		if ctx.Err() != nil {
+			c.Abort()
+			return
+		}
+		message := "暂时无法选择聊天渠道，请稍后重试"
+		if errors.Is(err, model.ErrNoWebChatChannel) {
+			message = "所选模型暂不可用，请选择其他模型"
+		}
+		abortWithMessage(c, http.StatusServiceUnavailable, message)
+		return
+	}
+	if err := SetupContextForSelectedChannel(c, channel, requestModel); err != nil {
+		abortUnsupportedChatReasoning(c)
+		return
+	}
+	c.Next()
+}
+
 func RequestedChatReasoning(c *gin.Context) *model.ChatReasoningRequest {
 	value, _ := c.Get(ctxkey.ChatReasoning)
 	reasoning, _ := value.(*model.ChatReasoningRequest)
@@ -122,34 +158,9 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 	c.Request.Header.Set("Authorization", fmt.Sprintf("Bearer %s", channel.Key))
 	c.Set(ctxkey.BaseURL, channel.GetBaseURL())
 	cfg, _ := channel.LoadConfig()
-	settings := channel.GetModelSettings(modelName, cfg)
+	settings := channel.GetModelSettings(modelName)
 	cfg.AllowFast = settings.AllowFast
 	c.Set(ctxkey.SystemPrompt, settings.SystemPrompt)
-	// this is for backward compatibility
-	if channel.Other != nil {
-		switch channel.Type {
-		case channeltype.Azure:
-			if cfg.APIVersion == "" {
-				cfg.APIVersion = *channel.Other
-			}
-		case channeltype.Xunfei:
-			if cfg.APIVersion == "" {
-				cfg.APIVersion = *channel.Other
-			}
-		case channeltype.Gemini:
-			if cfg.APIVersion == "" {
-				cfg.APIVersion = *channel.Other
-			}
-		case channeltype.AIProxyLibrary:
-			if cfg.LibraryID == "" {
-				cfg.LibraryID = *channel.Other
-			}
-		case channeltype.Ali:
-			if cfg.Plugin == "" {
-				cfg.Plugin = *channel.Other
-			}
-		}
-	}
 	c.Set(ctxkey.Config, cfg)
 	return nil
 }

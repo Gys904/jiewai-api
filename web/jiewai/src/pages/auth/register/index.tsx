@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type SyntheticEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router'
 import { Form, Input, Label, TextField, toast } from '@heroui/react'
-import { registerWithChallenge, sendEmailVerification } from '../../../api/authFlows'
+import { isTurnstileError, registerWithChallenge, sendEmailVerification } from '../../../api/authFlows'
 import { ApiError } from '../../../api/client'
 import { PendingButton } from '../../../components/common/PendingButton'
 import { useAuth } from '../../../contexts/auth'
@@ -25,7 +25,7 @@ function savedReferralCode() {
 export function RegisterPage() {
   const { t } = useTranslation()
   const { user } = useAuth()
-  const { status } = useStatus()
+  const { status, reload } = useStatus()
   const navigate = useNavigate()
   const location = useLocation()
   const [searchParams] = useSearchParams()
@@ -35,8 +35,7 @@ export function RegisterPage() {
   const [form, setForm] = useState({ username: '', password: '', confirm: '', email: '', code: '' })
   const [pending, setPending] = useState<'register' | 'email' | null>(null)
   const [validationError, setValidationError] = useState<string | null>(null)
-  const [turnstileToken, setTurnstileToken] = useState<string | null>(null)
-  const [verifiedSiteKey, setVerifiedSiteKey] = useState<string | null>(null)
+  const [turnstileToken, setTurnstileToken] = useState<{ widgetKey: string; value: string } | null>(null)
   const [challengeAttempt, setChallengeAttempt] = useState(0)
   const resend = useResendCountdown()
 
@@ -53,17 +52,14 @@ export function RegisterPage() {
 
   const needEmail = status?.email_verification === true
   const needsChallenge = status?.turnstile_check === true
-  const siteKey = status?.turnstile_site_key ?? ''
-  const showChallenge = needsChallenge && verifiedSiteKey !== siteKey
-  const challengeRequired = showChallenge && !turnstileToken
-  const token = showChallenge ? turnstileToken ?? undefined : undefined
+  const siteKey = status?.turnstile_site_key?.trim() ?? ''
+  const widgetKey = `${siteKey}:${challengeAttempt}`
+  const token = needsChallenge && turnstileToken?.widgetKey === widgetKey ? turnstileToken.value : undefined
+  const challengeRequired = needsChallenge && !token
   const loginState = from ? { from } : undefined
   const set = (key: keyof typeof form) => (value: string) => setForm((fields) => ({ ...fields, [key]: value }))
 
-  function recoverChallenge(error: unknown) {
-    const needsNewToken = error instanceof ApiError && error.message === 'Turnstile token 为空'
-    if (!showChallenge && !(needsChallenge && needsNewToken)) return
-    setVerifiedSiteKey(null)
+  function resetChallenge() {
     setTurnstileToken(null)
     setChallengeAttempt((value) => value + 1)
   }
@@ -75,17 +71,13 @@ export function RegisterPage() {
     setValidationError(null)
     try {
       await sendEmailVerification(form.email.trim(), token)
-      // A successful protected request means the server can check its session on subsequent requests.
-      if (showChallenge) {
-        setVerifiedSiteKey(siteKey)
-        setTurnstileToken(null)
-      }
       resend.start()
       toast.success(t('验证码已发送，请查收邮件'))
     } catch (err) {
-      recoverChallenge(err)
       toast.danger(t(err instanceof ApiError ? err.message : '验证码发送失败，请稍后重试'))
+      if (isTurnstileError(err)) await reload()
     } finally {
+      resetChallenge()
       setPending(null)
     }
   }
@@ -118,9 +110,10 @@ export function RegisterPage() {
       toast.success(t('注册成功，请登录'))
       void navigate('/login', { replace: true, state: loginState })
     } catch (err) {
-      recoverChallenge(err)
       toast.danger(t(err instanceof ApiError ? err.message : '注册失败，请稍后重试'))
+      if (isTurnstileError(err)) await reload()
     } finally {
+      resetChallenge()
       setPending(null)
     }
   }
@@ -176,7 +169,13 @@ export function RegisterPage() {
           </>
         )}
         {!status && <AuthStatusMessage />}
-        {showChallenge && <TurnstileWidget key={`${siteKey}:${challengeAttempt}`} siteKey={siteKey} onTokenChange={setTurnstileToken} />}
+        {needsChallenge && (
+          <TurnstileWidget
+            key={widgetKey}
+            siteKey={siteKey}
+            onTokenChange={(value) => setTurnstileToken(value ? { widgetKey, value } : null)}
+          />
+        )}
         <PendingButton type='submit' variant='primary' fullWidth className='min-h-11' isPending={pending === 'register'} isDisabled={!status || pending === 'email' || challengeRequired}>
           {t('注册')}
         </PendingButton>

@@ -18,9 +18,8 @@ function AboutSiteDetails() {
   ]
   const settings = [
     { label: '邮箱验证', enabled: status?.email_verification },
-    { label: 'GitHub 登录', enabled: status ? Boolean(status.github_oauth && status.github_client_id) : undefined },
-    { label: '飞书登录', enabled: status ? Boolean(status.lark_client_id) : undefined },
-    { label: '微信登录', enabled: status?.wechat_login },
+    { label: 'GitHub 登录', enabled: status?.github_oauth },
+    { label: 'Google 登录', enabled: status?.google_oauth },
     { label: '人机验证', enabled: status?.turnstile_check },
   ]
 

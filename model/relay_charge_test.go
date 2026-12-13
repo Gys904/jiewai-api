@@ -2,9 +2,11 @@ package model
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,6 +38,15 @@ func (rows ledgerTestRows) relayCharge(t *testing.T) RelayCharge {
 	return charge
 }
 
+func ledgerTestChargeByID(t *testing.T, id string) RelayCharge {
+	t.Helper()
+	var charge RelayCharge
+	if err := DB.Take(&charge, "id = ?", id).Error; err != nil {
+		t.Fatal(err)
+	}
+	return charge
+}
+
 func updateLedgerTestCharge(t *testing.T, charge RelayCharge, fields map[string]any) {
 	t.Helper()
 	if result := DB.Model(&RelayCharge{}).Where("id = ?", charge.ID).Updates(fields); result.Error != nil || result.RowsAffected != 1 {
@@ -47,6 +58,92 @@ func recoverLedgerTestCharges(t *testing.T, ctx context.Context) {
 	t.Helper()
 	if err := RecoverRelayCharges(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRecoverWalletRelayChargeWithoutTokens(t *testing.T) {
+	const (
+		held        money.Amount = 50
+		privateText              = "fixture-private-conversation"
+		credential               = "fixture-credential-not-a-real-key"
+	)
+	for _, tc := range []struct {
+		name       string
+		dispatched bool
+		status     string
+		actual     money.Amount
+	}{
+		{"expired before dispatch", false, relayChargeRefunded, 0},
+		{"expired after dispatch with no usage", true, relayChargeSettledUnknown, held},
+		{"saved metering", true, relayChargeSettled, 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := WithRelayLog(context.Background(), &RelayLogCapture{Log: Log{
+				RequestedModel: "fixture-alias", Content: privateText, TokenName: credential,
+				ErrorMessage: privateText, Group: "default",
+			}})
+			rows := newLedgerTestRows(t, 100, 5, false)
+			config.LogConsumeEnabled = true
+			restoreTokens := hideLedgerTestTokens(t)
+			hold := rows.reserveWallet(t, ctx, held)
+			if tc.dispatched {
+				if err := hold.MarkDispatched(ctx, rows.channel.Id, ledgerRelayModel, credential); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := ledgerTestAmounts{balance: 100 - tc.actual, remaining: 5, userSpent: tc.actual, channelSpent: tc.actual}
+			wantPrompt, wantCompletion := 0, 0
+			if tc.status == relayChargeSettled {
+				want.requests, wantPrompt, wantCompletion = 1, 7, 11
+				if err := hold.PrepareSettlement(ctx, &Log{
+					ChannelId: rows.channel.Id, ModelName: ledgerRelayModel, TokenName: credential,
+					Amount: tc.actual, PromptTokens: wantPrompt, CompletionTokens: wantCompletion,
+					Content: privateText, ErrorMessage: credential, Attempts: []LogAttempt{{ErrorMessage: privateText}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			charge := ledgerTestChargeByID(t, hold.state.record.ID)
+			if charge.TokenName != "" || strings.Contains(charge.Meter, privateText) || strings.Contains(charge.Meter, credential) {
+				t.Fatal("wallet charge saved private text or credential metadata")
+			}
+			updateLedgerTestCharge(t, charge, map[string]any{"lease_until": 0})
+			rows.reopen(t)
+			recoverLedgerTestCharges(t, ctx)
+			recoverLedgerTestCharges(t, ctx)
+			if saved := ledgerTestChargeByID(t, charge.ID); saved.Status != tc.status || saved.TokenID != 0 || saved.Limited {
+				t.Fatalf("recovered wallet charge: %+v, want %s and no token", saved, tc.status)
+			}
+			restoreTokens()
+			rows.assertAmounts(t, want)
+
+			var logs []Log
+			if err := LOG_DB.Find(&logs).Error; err != nil {
+				t.Fatal(err)
+			}
+			if tc.status == relayChargeRefunded {
+				if len(logs) != 0 {
+					t.Fatalf("recovered refund logged %d consumption rows", len(logs))
+				}
+				return
+			}
+			if len(logs) != 1 {
+				t.Fatalf("recovered settlement logged %d rows, want one", len(logs))
+			}
+			log := logs[0]
+			if log.Source != "web_chat" || log.Protocol != "openai_chat" || log.Endpoint != "/api/chat/completions" || log.TokenName != "" ||
+				log.Type != LogTypeConsume || log.ModelName != ledgerRelayModel || log.Reference != charge.ID || log.Amount != tc.actual ||
+				log.PromptTokens != wantPrompt || log.CompletionTokens != wantCompletion {
+				t.Fatalf("recovered wallet usage does not match the payer and metering: %+v", log)
+			}
+			if log.Billing == nil || log.Billing.Status != tc.status || log.Billing.ReservedAmount != held || log.Billing.SettledAmount != tc.actual {
+				t.Fatalf("unexpected recovered wallet billing: %+v", log.Billing)
+			}
+			encoded, err := json.Marshal(log)
+			if err != nil || strings.Contains(string(encoded), privateText) || strings.Contains(string(encoded), credential) {
+				t.Fatalf("recovered wallet log is not metadata-only: %v", err)
+			}
+		})
 	}
 }
 
@@ -391,6 +488,35 @@ func TestWalletEditsAndCreditsLeaveRoomForRefunds(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := second.Refund(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rows.assertAmounts(t, ledgerTestAmounts{balance: limit, remaining: limit})
+}
+
+func TestWalletAndKeyHoldsUseSeparateRefundHeadroom(t *testing.T) {
+	ctx := context.Background()
+	const limit money.Amount = math.MaxInt64
+	rows := newLedgerTestRows(t, limit, limit, false)
+	wallet := rows.reserveWallet(t, ctx, 30)
+	key := rows.reserve(t, 20)
+	rows.assertAmounts(t, ledgerTestAmounts{balance: limit - 50, remaining: limit - 20})
+
+	// The user refund space covers both holds, not just the finite key's hold.
+	if err := CreditUserWithLog(ctx, 1, &Log{UserId: rows.user.Id, Type: LogTypeTopup}); err == nil {
+		t.Fatal("credit left insufficient headroom for the combined wallet and key holds")
+	}
+	if tooHigh := limit - 19; rows.token.Update(&tooHigh, nil) == nil {
+		t.Fatal("key edit left insufficient headroom for its finite hold")
+	}
+	keyCapacity := limit - 20
+	if err := rows.token.Update(&keyCapacity, nil); err != nil {
+		t.Fatalf("wallet-only hold reduced key headroom: %v", err)
+	}
+	if err := wallet.Refund(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rows.assertAmounts(t, ledgerTestAmounts{balance: limit - 20, remaining: limit - 20})
+	if err := key.Refund(ctx); err != nil {
 		t.Fatal(err)
 	}
 	rows.assertAmounts(t, ledgerTestAmounts{balance: limit, remaining: limit})

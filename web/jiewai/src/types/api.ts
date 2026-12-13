@@ -2,6 +2,7 @@
 export interface ApiResponse<T = unknown> {
   success: boolean
   message: string
+  code?: string
   data?: T
 }
 
@@ -18,9 +19,8 @@ export interface User {
   request_count?: number
   group?: string
   aff_code?: string
-  github_id?: string
-  wechat_id?: string
-  lark_id?: string
+  github_bound?: boolean
+  google_bound?: boolean
 }
 
 /** GET /api/status 的 data。 */
@@ -36,19 +36,14 @@ export interface SiteStatus {
   chat_link: string
   display_currency: string
   email_verification: boolean
+  /** 授权开关已启用且站点和凭据配置就绪。 */
   github_oauth: boolean
-  github_client_id: string
-  lark_client_id: string
-  wechat_login: boolean
-  wechat_qrcode: string
+  google_oauth: boolean
+  /** 由服务端根据有效的站点地址生成，不依赖授权开关。 */
+  github_callback_url: string
+  google_callback_url: string
   turnstile_check: boolean
   turnstile_site_key: string
-  oidc: boolean
-  oidc_client_id: string
-  oidc_well_known: string
-  oidc_authorization_endpoint: string
-  oidc_token_endpoint: string
-  oidc_userinfo_endpoint: string
 }
 
 /** GET /api/user/dashboard 的一行：某天某个模型的用量，最近 7 天。 */
@@ -111,8 +106,6 @@ export interface LogBillingPrices {
   cache_write_price?: number
   cache_long_write_price?: number
   group_ratio?: number
-  model_ratio?: number
-  completion_ratio?: number
   version?: string
   currency?: string
 }
@@ -130,7 +123,7 @@ export interface LogBillingContext {
 
 export interface LogBilling {
   status: 'settled' | 'refunded' | 'failed' | 'none'
-  mode?: 'tokens' | 'request' | 'ratio' | 'images' | 'characters'
+  mode?: 'tokens' | 'request' | 'images' | 'characters'
   usage_source?: LogUsageSource
   quantity?: number
   input_tokens: number
@@ -178,7 +171,7 @@ export interface LogEntry {
   error_code?: string
   error_message?: string
   group?: string
-  source?: TestLogSource
+  source?: TestLogSource | 'web_chat'
   event?: QuotaLogEvent | TestLogEvent
   actor_id?: number
   reference?: string

@@ -24,7 +24,6 @@ func parseLogFilter(c *gin.Context, admin bool) (model.LogFilter, bool) {
 		return filter, false
 	}
 	switch filter.Category {
-	case "":
 	case "call":
 		if filter.Type != 0 && filter.Type != model.LogTypeConsume && filter.Type != model.LogTypeCallResult {
 			return filter, false
@@ -69,16 +68,6 @@ func getLogs(c *gin.Context, userId *int) {
 	writeLogResult(c, logs, err)
 }
 
-func SearchAllLogs(c *gin.Context) {
-	logs, err := model.SearchAllLogs(c.Query("keyword"))
-	writeLogResult(c, logs, err)
-}
-
-func SearchUserLogs(c *gin.Context) {
-	logs, err := model.SearchUserLogs(c.GetInt(ctxkey.Id), c.Query("keyword"))
-	writeLogResult(c, logs, err)
-}
-
 func GetLogsStat(c *gin.Context) {
 	getLogStat(c, nil)
 }
@@ -93,10 +82,6 @@ func getLogStat(c *gin.Context, userId *int) {
 	if !ok {
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": "无效的日志筛选条件"})
 		return
-	}
-	if userId != nil && filter.Category == "" {
-		// Keep the legacy self statistics filters for existing API clients.
-		filter.Channel, _ = strconv.Atoi(c.Query("channel"))
 	}
 	amount, err := model.SumLogAmount(filter, userId)
 	writeLogResult(c, gin.H{"amount": amount}, err)

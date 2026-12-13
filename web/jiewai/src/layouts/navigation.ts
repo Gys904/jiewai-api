@@ -12,19 +12,19 @@ interface NavItem {
   label: string
   icon: LucideIcon
   minRole?: number
-  chat?: boolean
   children?: { to: string; label: string }[]
 }
 
 export const NAV: NavItem[] = [
   { to: '/dashboard', label: '仪表盘', icon: LayoutDashboard },
+  { to: '/chat', label: '聊天', icon: MessageCircle },
+  { to: '/models', label: '模型广场', icon: Boxes },
   { to: '/token', label: 'API密钥', icon: KeyRound },
   { to: TOPUP_PATH, label: '充值中心', icon: Wallet },
   { to: USAGE_LOG_PATH, label: '调用日志', icon: ScrollText },
   { to: QUOTA_LOG_PATH, label: LOG_CATEGORY_LABELS.quota, icon: Wallet },
   { to: SECURITY_LOG_PATH, label: '账号安全记录', icon: KeyRound },
   { to: PERSONAL_SETTINGS, label: '个人资料', icon: UserRound },
-  { to: '/chat', label: '聊天', icon: MessageCircle, chat: true },
   { to: ADMIN_CHANNEL_PATH, label: '渠道管理', icon: Network, minRole: ROLE_ADMIN },
   { to: ADMIN_MODEL_PATH, label: '模型管理', icon: Boxes, minRole: ROLE_ADMIN },
   { to: ADMIN_USER_PATH, label: '用户管理', icon: Users, minRole: ROLE_ADMIN },

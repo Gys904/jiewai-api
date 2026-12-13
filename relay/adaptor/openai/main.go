@@ -14,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"jiewai-api/common"
 	"jiewai-api/common/conv"
+	"jiewai-api/common/ctxkey"
 	"jiewai-api/relay/adaptor"
 	"jiewai-api/relay/model"
 	"jiewai-api/relay/relaymode"
@@ -51,6 +52,8 @@ func hasFinishReason(reason string) bool {
 
 func StreamHandler(c *gin.Context, resp *http.Response, relayMode int) (*model.ErrorWithStatusCode, string, *model.Usage) {
 	defer resp.Body.Close()
+	webChat := c.GetBool(ctxkey.WebChat)
+	const maxWebChatOutputBytes = 256 << 10
 	var responseText strings.Builder
 	var usage *model.Usage
 	var latestOutput *int
@@ -79,7 +82,9 @@ func StreamHandler(c *gin.Context, resp *http.Response, relayMode int) (*model.E
 			usage.ContextInput = usageEvidence.counts.observedContext()
 			usage.ContextUsage = usageEvidence.missingFields(latestOutput, usage.PromptTokensDetails, usage.ContextInput)
 		}
-		render.Done(c)
+		if !webChat {
+			render.Done(c)
+		}
 		return usage
 	}
 	scanner := adaptor.NewStreamScanner(resp.Body)
@@ -108,6 +113,9 @@ func StreamHandler(c *gin.Context, resp *http.Response, relayMode int) (*model.E
 			return ErrorWrapper(err, "invalid_stream_event", http.StatusBadGateway), "", nil
 		}
 		if event.Error != nil {
+			if webChat {
+				return ErrorWrapper(fmt.Errorf("upstream emitted a chat error"), "web_chat_upstream_failed", http.StatusBadGateway), "", nil
+			}
 			return &model.ErrorWithStatusCode{Error: *event.Error, StatusCode: http.StatusBadGateway}, "", nil
 		}
 		if event.Usage != nil {
@@ -123,6 +131,23 @@ func StreamHandler(c *gin.Context, resp *http.Response, relayMode int) (*model.E
 			ended := choice.FinishReason != nil && hasFinishReason(*choice.FinishReason)
 			hasFinishedChoice = hasFinishedChoice || ended
 			finished[choice.Index] = finished[choice.Index] || ended
+			if webChat {
+				content, text := choice.Delta.Content.(string)
+				reasoning := conv.AsString(choice.Delta.ReasoningContent)
+				if choice.Index != 0 || len(choice.Delta.ToolCalls) != 0 || (!text && choice.Delta.Content != nil) {
+					return ErrorWrapper(fmt.Errorf("unsupported web chat stream event"), "invalid_stream_event", http.StatusBadGateway), "", nil
+				}
+				if responseText.Len()+len(content)+len(reasoning) > maxWebChatOutputBytes {
+					return ErrorWrapper(fmt.Errorf("web chat response exceeds the limit"), "web_chat_output_limit", http.StatusBadGateway), "", nil
+				}
+				responseText.WriteString(content)
+				responseText.WriteString(reasoning)
+				if content != "" {
+					// Web chat needs only the text delta, not provider metadata or tool arguments.
+					_ = render.ObjectData(c, gin.H{"choices": []gin.H{{"index": 0, "delta": gin.H{"content": content}}}})
+				}
+				continue
+			}
 			responseText.WriteString(choice.Text)
 			responseText.WriteString(conv.AsString(choice.Delta.Content))
 			responseText.WriteString(conv.AsString(choice.Delta.ReasoningContent))
@@ -145,7 +170,9 @@ func StreamHandler(c *gin.Context, resp *http.Response, relayMode int) (*model.E
 				continue
 			}
 		}
-		render.StringData(c, data)
+		if !webChat {
+			render.StringData(c, data)
+		}
 	}
 	if err := scanner.Err(); err != nil {
 		return ErrorWrapper(err, "stream_read_failed", http.StatusBadGateway), "", nil

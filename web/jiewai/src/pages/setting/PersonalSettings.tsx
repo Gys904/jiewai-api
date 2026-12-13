@@ -32,10 +32,6 @@ function PersonalSettingsContent({ userId, navigation }: { userId: number; navig
     await refresh({ afterWrite: true })
   }
 
-  async function refreshProfile() {
-    if (!await refresh({ afterWrite: true })) throw new Error('无法读取个人资料，请重试。')
-  }
-
   const profileReady = profile !== null
 
   return (
@@ -61,7 +57,7 @@ function PersonalSettingsContent({ userId, navigation }: { userId: number; navig
         </div>
         <div className='grid min-w-0 grid-cols-1 gap-5'>
           <BindingCard
-            profile={profile} actions={actions} refreshProfile={refreshProfile}
+            profile={profile} actions={actions}
             onEmailBound={(email) => {
               patchProfile(userId, { email })
               void refresh({ afterWrite: true })

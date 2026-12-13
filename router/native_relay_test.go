@@ -909,18 +909,19 @@ func newNativeRelayFixture(t *testing.T) *nativeRelayFixture {
 	if err := f.token.Insert(); err != nil {
 		t.Fatal(err)
 	}
-	insert := func(provider, keyHeader, alias, mapped string, channelType int, cfg string) nativeRelayTarget {
+	insert := func(provider, keyHeader, alias, mapped string, channelType int, settings string) nativeRelayTarget {
 		t.Helper()
 		base, mapping := "https://"+provider+".native.relay.test", fmt.Sprintf(`{%q:%q}`, alias, mapped)
 		// Both names are routable so the model restriction is tested independently.
 		channel := model.Channel{Type: channelType, Group: f.user.Group, Name: provider, Key: provider + "-channel-key",
-			Models: alias + "," + mapped, ModelMapping: &mapping, BaseURL: &base, Config: cfg}
+			Models: alias + "," + mapped, ModelMapping: &mapping, BaseURL: &base, ModelSettingsJSON: settings}
 		if err := channel.Insert(); err != nil {
 			t.Fatal(err)
 		}
 		return nativeRelayTarget{channel: channel, alias: alias, mapped: mapped, keyHeader: keyHeader}
 	}
-	f.claude = insert("claude", claudeKeyHeader, nativeClaudeAlias, nativeClaudeModel, channeltype.Anthropic, `{"allow_fast":true}`)
+	claudeSettings := fmt.Sprintf(`{%q:{"allow_fast":true},%q:{"allow_fast":true}}`, nativeClaudeAlias, nativeClaudeModel)
+	f.claude = insert("claude", claudeKeyHeader, nativeClaudeAlias, nativeClaudeModel, channeltype.Anthropic, claudeSettings)
 	f.gemini = insert("gemini", geminiKeyHeader, nativeGeminiAlias, nativeGeminiModel, channeltype.Gemini, "")
 	priority, base := int64(10), "https://incompatible.native.relay.test"
 	wrongType := model.Channel{Type: channeltype.OpenAI, Group: f.user.Group, Name: "incompatible", Key: "decoy-channel-key",

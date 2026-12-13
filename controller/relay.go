@@ -50,8 +50,12 @@ func relayHelper(c *gin.Context, relayMode int) *model.ErrorWithStatusCode {
 	default:
 		err = controller.RelayTextHelper(c)
 	}
-	if err != nil && relaymode.IsNativeGeneration(relayMode) {
-		err.Message = render.RedactNativeCredentials(c, err.Message)
+	if err != nil {
+		if c.GetBool(ctxkey.WebChat) {
+			err.Error = safeWebChatError(err)
+		} else if relaymode.IsNativeGeneration(relayMode) {
+			err.Message = render.RedactNativeCredentials(c, err.Message)
+		}
 	}
 	if capture != nil {
 		attempt := &capture.Attempt
@@ -82,7 +86,8 @@ func relayHelper(c *gin.Context, relayMode int) *model.ErrorWithStatusCode {
 func Relay(c *gin.Context) {
 	ctx := c.Request.Context()
 	relayMode := relaymode.GetByPath(c.Request.URL.Path)
-	if config.DebugEnabled {
+	webChat := c.GetBool(ctxkey.WebChat)
+	if config.DebugEnabled && !webChat {
 		requestBody, _ := common.GetRequestBody(c)
 		logger.Debugf(ctx, "request body: %s", string(requestBody))
 	}
@@ -94,13 +99,16 @@ func Relay(c *gin.Context) {
 		return
 	}
 	if ctx.Err() != nil {
+		if webChat && ctx.Err() == context.DeadlineExceeded {
+			writeWebChatTimeout(c)
+		}
 		return
 	}
 	lastFailedChannelId := channelId
 	channelName := c.GetString(ctxkey.ChannelName)
 	group := c.GetString(ctxkey.Group)
 	originalModel := c.GetString(ctxkey.OriginalModel)
-	go processChannelRelayError(ctx, userId, channelId, channelName, *bizErr)
+	go processChannelRelayError(ctx, userId, channelId, channelName, *bizErr, webChat)
 	requestId := c.GetString(helper.RequestIdKey)
 	retryTimes := config.RetryTimes
 	if !shouldRetry(c, bizErr) {
@@ -109,9 +117,19 @@ func Relay(c *gin.Context) {
 	}
 	reasoning := middleware.RequestedChatReasoning(c)
 	for i := retryTimes; i > 0; i-- {
-		channel, err := dbmodel.CacheGetRandomSatisfiedChannel(group, originalModel, relayMode, i != retryTimes, reasoning)
+		var channel *dbmodel.Channel
+		var err error
+		if webChat {
+			channel, err = dbmodel.SelectWebChatChannel(ctx, group, originalModel, lastFailedChannelId)
+		} else {
+			channel, err = dbmodel.CacheGetRandomSatisfiedChannel(group, originalModel, relayMode, i != retryTimes, reasoning)
+		}
 		if err != nil {
-			logger.Errorf(ctx, "CacheGetRandomSatisfiedChannel failed: %+v", err)
+			if webChat {
+				logger.Error(ctx, "no eligible web chat channel for retry")
+			} else {
+				logger.Errorf(ctx, "CacheGetRandomSatisfiedChannel failed: %+v", err)
+			}
 			break
 		}
 		logger.Infof(ctx, "using channel #%d to retry (remain times %d)", channel.Id, i)
@@ -125,18 +143,24 @@ func Relay(c *gin.Context) {
 		requestBody, err := common.GetRequestBody(c)
 		c.Request.Body = io.NopCloser(bytes.NewBuffer(requestBody))
 		bizErr = relayHelper(c, relayMode)
-		if bizErr == nil || ctx.Err() != nil {
+		if bizErr == nil {
 			return
+		}
+		if ctx.Err() != nil {
+			break
 		}
 		channelId := c.GetInt(ctxkey.ChannelId)
 		lastFailedChannelId = channelId
 		channelName := c.GetString(ctxkey.ChannelName)
-		go processChannelRelayError(ctx, userId, channelId, channelName, *bizErr)
+		go processChannelRelayError(ctx, userId, channelId, channelName, *bizErr, webChat)
 		if !shouldRetry(c, bizErr) {
 			break
 		}
 	}
 	if ctx.Err() != nil {
+		if webChat && ctx.Err() == context.DeadlineExceeded {
+			writeWebChatTimeout(c)
+		}
 		return
 	}
 	if bizErr.StatusCode == http.StatusTooManyRequests {
@@ -168,6 +192,9 @@ func shouldRetry(c *gin.Context, err *model.ErrorWithStatusCode) bool {
 		return false
 	}
 	statusCode := err.StatusCode
+	if c.GetBool(ctxkey.WebChat) {
+		return statusCode == http.StatusTooManyRequests || statusCode/100 == 5
+	}
 	if statusCode == http.StatusTooManyRequests {
 		return true
 	}
@@ -188,9 +215,13 @@ func hasUnconfirmedRelayCharge(err *model.ErrorWithStatusCode) bool {
 	return err.RefundFailed || code == "reserve_charge_failed" || code == "mark_dispatch_failed" || code == "relay_charge_lease_lost"
 }
 
-func processChannelRelayError(ctx context.Context, userId int, channelId int, channelName string, err model.ErrorWithStatusCode) {
+func processChannelRelayError(ctx context.Context, userId int, channelId int, channelName string, err model.ErrorWithStatusCode, webChat bool) {
 	// Local funds or price failures are unrelated to upstream health.
-	if code, _ := err.Code.(string); hasUnconfirmedRelayCharge(&err) || code == "model_price_not_configured" || code == "invalid_model_price" {
+	code, _ := err.Code.(string)
+	if hasUnconfirmedRelayCharge(&err) || code == "model_price_not_configured" || code == "invalid_model_price" {
+		return
+	}
+	if webChat && err.StatusCode == http.StatusForbidden {
 		return
 	}
 	logger.Errorf(ctx, "relay error (channel id %d, user id: %d): %s", channelId, userId, err.Message)

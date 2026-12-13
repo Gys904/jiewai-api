@@ -8,6 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"jiewai-api/common"
+	"jiewai-api/common/ctxkey"
 	"jiewai-api/common/logger"
 	"jiewai-api/common/render"
 	"jiewai-api/relay/relaymode"
@@ -18,6 +19,19 @@ func RelayPanicRecover() gin.HandlerFunc {
 		defer func() {
 			if err := recover(); err != nil {
 				ctx := c.Request.Context()
+				if c.GetBool(ctxkey.WebChat) {
+					logger.Error(ctx, "unexpected error relaying web chat")
+					failure := gin.H{"error": gin.H{"type": "jiewai_api_error", "code": "web_chat_failed", "message": "站内聊天暂时不可用，请稍后重试。"}}
+					if c.Writer.Written() {
+						_ = render.ObjectData(c, failure)
+						c.Abort()
+					} else {
+						c.Writer.Header().Del("Transfer-Encoding")
+						c.Header("Content-Type", "application/json; charset=utf-8")
+						c.AbortWithStatusJSON(http.StatusInternalServerError, failure)
+					}
+					return
+				}
 				mode := relaymode.GetByPath(c.Request.URL.Path)
 				native := relaymode.IsNativeGeneration(mode)
 				panicMessage := fmt.Sprint(err)

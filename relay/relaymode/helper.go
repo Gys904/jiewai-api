@@ -32,7 +32,18 @@ func ParseGeminiPath(path string) (model string, stream bool, ok bool) {
 	}
 }
 
+// IsWebChatPath identifies the reserved namespace, including unmatched child routes.
+func IsWebChatPath(path string) bool {
+	return path == webChatPathPrefix || strings.HasPrefix(path, webChatPathPrefix+"/")
+}
+
 func GetByPath(path string) int {
+	if IsWebChatPath(path) {
+		if path == WebChatCompletionsPath {
+			return ChatCompletions
+		}
+		return Unknown
+	}
 	if path == AnthropicMessagesPath {
 		return AnthropicMessages
 	}

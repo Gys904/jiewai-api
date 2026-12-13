@@ -2,11 +2,13 @@ import type { ApiResponse } from '../types/api'
 
 export class ApiError extends Error {
   status: number
+  code?: string
 
-  constructor(message: string, status = 200) {
+  constructor(message: string, status = 200, code?: string) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.code = code
   }
 }
 
@@ -29,6 +31,7 @@ interface RequestOptions {
   query?: Query
   body?: unknown
   signal?: AbortSignal
+  headers?: HeadersInit
 }
 
 function buildUrl(path: string, query?: Query): string {
@@ -46,9 +49,10 @@ function buildUrl(path: string, query?: Query): string {
  */
 export async function request<T = undefined>(
   path: string,
-  { method = 'GET', query, body, signal }: RequestOptions = {},
+  { method = 'GET', query, body, signal, headers: customHeaders }: RequestOptions = {},
 ): Promise<T> {
-  const headers = new Headers({ 'Accept-Language': document.documentElement.lang })
+  const headers = new Headers(customHeaders)
+  headers.set('Accept-Language', document.documentElement.lang)
   if (body !== undefined) headers.set('Content-Type', 'application/json')
 
   const res = await fetch(buildUrl(path, query), {
@@ -72,6 +76,6 @@ export async function request<T = undefined>(
   }
 
   if (!payload) throw new ApiError(`请求失败（HTTP ${res.status}）`, res.status)
-  if (!payload.success) throw new ApiError(payload.message || '请求失败', res.status)
+  if (!payload.success) throw new ApiError(payload.message || '请求失败', res.status, payload.code)
   return payload.data as T
 }

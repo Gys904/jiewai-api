@@ -23,7 +23,7 @@ var TopUpLink = ""
 var ChatLink = ""
 var DisplayTokenStatEnabled = true
 
-// Any options with "Secret", "Token" in its key won't be return by GetOptions
+// GetOptions omits options whose keys end in "Token", "Secret", or "SecretKey".
 
 var SessionSecret = uuid.New().String()
 
@@ -52,15 +52,24 @@ func LedgerOptions() (signup, inviter, invitee, lowBalance money.Amount, tokenBu
 	return SignupBonus, InviterBonus, InviteeBonus, LowBalanceThreshold, ReservationTokenBuffer
 }
 
+func EmailOptions() (verify bool, from string) {
+	OptionMapRWMutex.RLock()
+	defer OptionMapRWMutex.RUnlock()
+	return EmailVerificationEnabled, SMTPFrom
+}
+
+func TurnstileOptions() (enabled bool, siteKey, secretKey string) {
+	OptionMapRWMutex.RLock()
+	defer OptionMapRWMutex.RUnlock()
+	return TurnstileCheckEnabled, TurnstileSiteKey, TurnstileSecretKey
+}
+
 var ItemsPerPage = 10
 var MaxRecentItems = 100
 
 var PasswordLoginEnabled = true
 var PasswordRegisterEnabled = true
 var EmailVerificationEnabled = false
-var GitHubOAuthEnabled = false
-var OidcEnabled = false
-var WeChatAuthEnabled = false
 var TurnstileCheckEnabled = false
 var RegisterEnabled = true
 
@@ -88,23 +97,6 @@ var SMTPPort = 587
 var SMTPAccount = ""
 var SMTPFrom = ""
 var SMTPToken = ""
-
-var GitHubClientId = ""
-var GitHubClientSecret = ""
-
-var LarkClientId = ""
-var LarkClientSecret = ""
-
-var OidcClientId = ""
-var OidcClientSecret = ""
-var OidcWellKnown = ""
-var OidcAuthorizationEndpoint = ""
-var OidcTokenEndpoint = ""
-var OidcUserinfoEndpoint = ""
-
-var WeChatServerAddress = ""
-var WeChatServerToken = ""
-var WeChatAccountQRCodeImageURL = ""
 
 var MessagePusherAddress = ""
 var MessagePusherToken = ""

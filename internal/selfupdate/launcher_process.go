@@ -9,11 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"runtime"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -23,9 +21,6 @@ const (
 	buildInfoTimeout = 5 * time.Second
 	startupTimeout   = 90 * time.Second
 	stopTrialTimeout = 10 * time.Second
-	statusTimeout    = 2 * time.Second
-	statusInterval   = 200 * time.Millisecond
-	maxStatusSize    = 2 << 20
 )
 
 // VerifyBuild checks the staged bytes before asking the executable for its
@@ -97,7 +92,7 @@ func inspectBuild(ctx context.Context, path string, env []string) (BuildInfo, er
 	defer cancel()
 	var output bytes.Buffer
 	cmd := exec.CommandContext(ctx, path, InfoFlag)
-	cmd.Env = appEnvironment(env, "", "", "")
+	cmd.Env = appEnvironment(env, "", "", startupControl{})
 	cmd.Stdout = &limitWriter{dest: &output, remaining: maxInfoSize}
 	cmd.WaitDelay = time.Second
 	runtime.LockOSThread()
@@ -110,8 +105,7 @@ func inspectBuild(ctx context.Context, path string, env []string) (BuildInfo, er
 	if err := json.Unmarshal(output.Bytes(), &info); err != nil {
 		return BuildInfo{}, fmt.Errorf("decode executable build info: %w", err)
 	}
-	info.Version = normalizeReportedVersion(info.Version)
-	if info.Version == "" {
+	if !ValidVersion(info.Version) {
 		return BuildInfo{}, errors.New("executable does not report a stable version")
 	}
 	if info.Compatibility != Compatibility {
@@ -120,16 +114,20 @@ func inspectBuild(ctx context.Context, path string, env []string) (BuildInfo, er
 	return info, nil
 }
 
-func appEnvironment(env []string, dir, ready, sessionSecret string) []string {
-	mode := "0"
+func appEnvironment(env []string, dir, sessionSecret string, control startupControl) []string {
+	mode, readOnly := "0", "0"
 	if dir != "" {
 		mode = "1"
+	}
+	if control.readOnly {
+		readOnly = "1"
 	}
 	childEnv := append([]string(nil), env...)
 	// The last definition wins in exec.Cmd.Env, including when a caller supplied
 	// stale launcher variables. Empty values keep dotenv from restoring them.
-	return append(childEnv, ModeEnv+"="+mode, StateDirEnv+"="+dir,
-		ReadyFileEnv+"="+ready, SessionSecretEnv+"="+sessionSecret)
+	return append(childEnv, ModeEnv+"="+mode, StateDirEnv+"="+dir, SessionSecretEnv+"="+sessionSecret,
+		admissionAddressEnv+"="+control.address, admissionNonceEnv+"="+control.nonce,
+		bootIdentityEnv+"="+control.bootID, readOnlyStartupEnv+"="+readOnly)
 }
 
 type childProcess struct {
@@ -138,21 +136,23 @@ type childProcess struct {
 	err     error
 }
 
-func (l launcher) start(app application, managed bool, ready string) (*childProcess, error) {
+func (l launcher) start(ctx context.Context, app application, managed bool, control startupControl) (*childProcess, error) {
 	if app.pkg != nil {
-		if err := verifyExecutable(l.ctx, l.dir, *app.pkg); err != nil {
+		if err := verifyExecutable(ctx, l.dir, *app.pkg); err != nil {
 			return nil, err
 		}
 	}
-	if err := l.ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	dir := ""
 	if managed {
 		dir = l.dir
 	}
+	// Do not tie the child's lifetime to the startup context. A process that
+	// has been admitted is allowed to serve until its normal exit or shutdown.
 	cmd := exec.Command(app.path, l.args...)
-	cmd.Env = appEnvironment(l.env, dir, ready, l.sessionSecret)
+	cmd.Env = appEnvironment(l.env, dir, l.sessionSecret, control)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	configureChild(cmd)
 	if err := cmd.Start(); err != nil {
@@ -198,156 +198,165 @@ func (l launcher) waitForExit(child *childProcess) int {
 
 func (child *childProcess) forward(sig os.Signal) {
 	if err := child.process.Signal(sig); err != nil && !errors.Is(err, os.ErrProcessDone) {
-		child.process.Kill()
+		_ = child.process.Kill()
 	}
 }
 
-func (l launcher) stopTrial(child *childProcess) {
-	if l.ctx.Err() != nil {
-		l.waitForExit(child)
+func (child *childProcess) stopTrial() {
+	select {
+	case <-child.done:
 		return
+	default:
 	}
 	child.forward(syscall.SIGTERM)
 	timer := time.NewTimer(stopTrialTimeout)
 	defer timer.Stop()
 	select {
 	case <-child.done:
-	case <-l.ctx.Done():
-		l.waitForExit(child)
 	case <-timer.C:
-		child.process.Kill()
+		_ = child.process.Kill()
 		<-child.done
 	}
 }
 
-func (l launcher) startChecked(app application) (*childProcess, error) {
-	readyFile, err := os.CreateTemp(l.dir, ".ready-*.json")
-	if err != nil {
-		return nil, err
+func (child *childProcess) exitError() error {
+	select {
+	case <-child.done:
+		return fmt.Errorf("app exited during startup with code %d", processExitCode(child.err))
+	default:
+		return nil
 	}
-	defer os.Remove(readyFile.Name())
-	if err := readyFile.Close(); err != nil {
-		return nil, err
-	}
-	child, err := l.start(app, true, readyFile.Name())
-	if err != nil {
-		return nil, err
-	}
-	if err := l.waitForReady(child, readyFile.Name(), app.info); err != nil {
-		var exited *startupExitError
-		if !errors.As(err, &exited) {
-			l.stopTrial(child)
-		}
-		return child, err
-	}
-	return child, nil
 }
 
-type startupExitError struct{ code int }
-
-func (err *startupExitError) Error() string {
-	return fmt.Sprintf("app exited during startup with code %d", err.code)
+func (child *childProcess) startupError(ctx context.Context) error {
+	if err := child.exitError(); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
-func (l launcher) waitForReady(child *childProcess, file string, info BuildInfo) error {
+type bootCommit struct {
+	before State
+	after  State
+}
+
+// startChecked is shared by initial selection, update trials and recovery. The
+// state directory is deliberately not part of transport setup, so a known app
+// can still be checked and admitted with its installer disabled after journal IO
+// failures.
+func (l launcher) startChecked(app application, readOnly bool, commit *bootCommit) (runningApp, error) {
 	ctx, cancel := context.WithTimeout(l.ctx, l.startupTimeout)
 	defer cancel()
-	client := &http.Client{
-		Transport: &http.Transport{},
-		Timeout:   statusTimeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+	listener, control, err := listenForAdmission(readOnly)
+	if err != nil {
+		return runningApp{}, err
 	}
-	defer client.CloseIdleConnections()
-	ticker := time.NewTicker(statusInterval)
-	defer ticker.Stop()
-	var port int
-	var statusErr error
-	for {
-		select {
-		case <-child.done:
-			return &startupExitError{code: processExitCode(child.err)}
-		case <-ctx.Done():
-			if statusErr != nil {
-				return fmt.Errorf("startup check: %w (%v)", ctx.Err(), statusErr)
-			}
-			return ctx.Err()
-		case <-ticker.C:
+	defer listener.Close()
+	child, err := l.start(ctx, app, commit != nil, control)
+	if err != nil {
+		return runningApp{}, err
+	}
+	permitted := false
+	defer func() {
+		if !permitted {
+			child.stopTrial()
 		}
-		if port == 0 {
-			var err error
-			port, err = readReadyPort(file, info)
-			if err != nil {
-				return err
-			}
-		}
-		if port == 0 {
-			continue
-		}
-		if err := checkStatus(ctx, client, port, info.Version); err != nil {
-			if ctx.Err() == nil || statusErr == nil {
-				statusErr = err
-			}
-			continue
-		}
-		select {
-		case <-child.done:
-			return &startupExitError{code: processExitCode(child.err)}
-		default:
-			return ctx.Err()
+	}()
+	conn, reader, err := awaitReady(ctx, listener, child, control, app.info)
+	if err != nil {
+		return runningApp{}, err
+	}
+	defer conn.Close()
+	defer closeOnCancel(ctx, conn)()
+	var proposed State
+	boot := bootRecord{ID: control.bootID, Version: app.info.Version}
+	if commit != nil {
+		proposed = commit.before
+		proposed.proposal = &bootProposal{bootRecord: boot, Package: app.pkg}
+		if err := l.saveState(proposed); err != nil {
+			// Even if rename succeeded and directory sync failed, this record
+			// retains the verified pair and does not claim a successful boot.
+			return runningApp{}, err
 		}
 	}
-}
+	if err := child.startupError(ctx); err != nil {
+		return runningApp{}, err
+	}
+	if err := sendAdmissionByte(conn, admissionProbe); err != nil {
+		return runningApp{}, fmt.Errorf("check app after durable selection: %w", err)
+	}
+	response, err := reader.ReadByte()
+	if err != nil || response != admissionAlive {
+		return runningApp{}, fmt.Errorf("app did not confirm readiness after selection: %w", protocolError(err))
+	}
+	if err := child.startupError(ctx); err != nil {
+		return runningApp{}, err
+	}
 
-func readReadyPort(file string, expected BuildInfo) (int, error) {
-	data, err := readPrivateFile(file, maxInfoSize)
-	if errors.Is(err, os.ErrNotExist) || (err == nil && len(data) == 0) {
-		return 0, nil
+	// From the first possible delivery of a permit, a timeout may no longer
+	// kill or replace this child. If delivery cannot be confirmed, close the
+	// channel and supervise it until it actually exits before trying again.
+	n, receiptErr := conn.Write([]byte{admissionPermit})
+	if n == 0 {
+		return runningApp{}, fmt.Errorf("app was not admitted: %w", protocolError(receiptErr))
 	}
-	if err != nil {
-		return 0, err
+	permitted = true
+	if receiptErr == nil {
+		response, receiptErr = reader.ReadByte()
+		if receiptErr == nil && response != admissionReceived {
+			receiptErr = protocolError(nil)
+		}
 	}
-	var ready readyInfo
-	if err := json.Unmarshal(data, &ready); err != nil {
-		return 0, fmt.Errorf("decode readiness file: %w", err)
+	if receiptErr != nil {
+		conn.Close()
+		launcherLog("admission receipt for %s is uncertain, supervising app: %v", app.info.Version, receiptErr)
+		code := l.waitForExit(child)
+		return runningApp{}, fmt.Errorf("app exited with code %d after uncertain admission: %w", code, receiptErr)
 	}
-	ready.Version = normalizeReportedVersion(ready.Version)
-	if ready.BuildInfo != expected || ready.Port < 1 || ready.Port > 65535 {
-		return 0, errors.New("readiness file does not match the inspected build or a valid TCP port")
+	if err := child.exitError(); err != nil {
+		return runningApp{}, err
 	}
-	return ready.Port, nil
-}
 
-func checkStatus(ctx context.Context, client *http.Client, port int, version string) error {
-	url := "http://127.0.0.1:" + strconv.Itoa(port) + ReadinessPath
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
+	running := runningApp{child: child, boot: boot}
+	if commit == nil {
+		return running, nil
 	}
-	response, err := client.Do(request)
-	if err != nil {
-		return err
+	running.state = commit.before
+	// A potentially admitted app must keep running even if the remaining
+	// installer bookkeeping exceeds the startup deadline or fails.
+	if ctx.Err() != nil {
+		return running, nil
 	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("status endpoint returned HTTP %d", response.StatusCode)
+	confirmed := commit.after
+	confirmed.boot, confirmed.proposal = &boot, nil
+	writeErr := l.saveState(confirmed)
+	if exitErr := child.exitError(); exitErr != nil {
+		// No process remains to supervise. Keep the previous pair for checked
+		// recovery; a failed restore is handled like any other journal error.
+		return runningApp{}, errors.Join(exitErr, l.saveState(proposed))
 	}
-	data, err := readLimited(response.Body, maxStatusSize)
-	if err != nil {
-		return err
+	if writeErr != nil {
+		launcherLog("app %s admitted with installer disabled: %v", app.info.Version, writeErr)
+		// The final rename may be visible. Leave the checkpoint on the old
+		// pair so a cold start is safe even if restoring the proposal fails.
+		if err := l.saveState(proposed); err != nil {
+			launcherLog("could not restore the pending boot proposal: %v", err)
+		}
+		return running, nil
 	}
-	var status struct {
-		Success bool `json:"success"`
-		Data    struct {
-			Version string `json:"version"`
-		} `json:"data"`
+	if err := l.saveVerifiedState(confirmed); err != nil {
+		launcherLog("app %s admitted with installer disabled: could not sync the verified checkpoint: %v", app.info.Version, err)
+		return running, nil
 	}
-	if err := json.Unmarshal(data, &status); err != nil {
-		return err
+	running.state = confirmed
+	if ctx.Err() == nil {
+		// Both records must be durable before this child can install another
+		// update. A lost byte leaves its installer disabled as well.
+		if err := sendAdmissionByte(conn, admissionInstaller); err != nil {
+			launcherLog("could not confirm installer availability for %s: %v", app.info.Version, err)
+		} else {
+			running.managed = true
+		}
 	}
-	if !status.Success || normalizeReportedVersion(status.Data.Version) != version {
-		return errors.New("status endpoint did not report success for the inspected build")
-	}
-	return nil
+	return running, nil
 }

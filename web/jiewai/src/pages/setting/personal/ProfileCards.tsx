@@ -11,8 +11,6 @@ const USERNAME_LIMIT = 12
 const DISPLAY_NAME_LIMIT = 20
 const PASSWORD_MIN = 8
 const PASSWORD_MAX = 20
-// UpdateSelf treats this exact value as a request to keep the current password.
-const UNCHANGED_PASSWORD = '$I_LOVE_U'
 
 export function ProfileCard({ profile, actions, onSaved }: {
   profile: User | null
@@ -115,8 +113,7 @@ export function PasswordCard({ actions, requirePasswordChange, isDisabled }: {
   const passwordInput = useRef<HTMLInputElement>(null)
   const passwordLength = [...password].length
   let passwordError = ''
-  if (password === UNCHANGED_PASSWORD) passwordError = t('此密码由系统保留，请使用其他密码。')
-  else if (password && (passwordLength < PASSWORD_MIN || passwordLength > PASSWORD_MAX)) {
+  if (password && (passwordLength < PASSWORD_MIN || passwordLength > PASSWORD_MAX)) {
     passwordError = t('密码长度须为 {{minimum}} 至 {{maximum}} 个字符。', { minimum: PASSWORD_MIN, maximum: PASSWORD_MAX })
   }
   const confirmationError = confirmation && confirmation !== password ? t('两次输入的密码不一致。') : ''

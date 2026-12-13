@@ -137,8 +137,7 @@ function UserEditor({ target, onClose }: { target: AdminUser | null | undefined;
   const passwordLength = [...password].length
   const passwordError = !isCreate && !password ? null
     : passwordLength < 8 || passwordLength > 20 ? t('密码长度必须为 8 至 20 个字符。')
-      : utf8.encode(password).length > 72 ? t('密码不能超过 72 个 UTF-8 字节。')
-        : original && password === '$I_LOVE_U' ? t('此密码无法通过管理接口设置，请使用其他密码。') : null
+      : utf8.encode(password).length > 72 ? t('密码不能超过 72 个 UTF-8 字节。') : null
   const groupError = groupChanged && [...group].length > 32
   const balanceError = balanceChanged && atoms === undefined ? t('请输入有效的金额（最多 8 位小数）。') : null
 
@@ -191,10 +190,8 @@ function UserEditor({ target, onClose }: { target: AdminUser | null | undefined;
 
   const bindings = [
     { label: '邮箱', value: original?.email },
-    { label: 'GitHub 账户', value: original?.github_id },
-    { label: '微信账户', value: original?.wechat_id },
-    ...(original?.lark_id ? [{ label: '飞书账户', value: original.lark_id }] : []),
-    ...(original?.oidc_id ? [{ label: 'OIDC 账户', value: original.oidc_id }] : []),
+    { label: 'GitHub 账户', value: original?.github_bound === true ? t('已绑定') : undefined },
+    { label: 'Google 账户', value: original?.google_bound === true ? t('已绑定') : undefined },
   ]
 
   return (

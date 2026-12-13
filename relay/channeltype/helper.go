@@ -7,7 +7,11 @@ import (
 	"jiewai-api/relay/relaymode"
 )
 
-var ResponsesTypes = []int{OpenAI, OpenAICompatible, Custom}
+var ResponsesTypes = []int{OpenAI, OpenAICompatible}
+
+func IsValid(channelType int) bool {
+	return channelType > Unknown && channelType < Dummy && channelType != reservedType8
+}
 
 // RelayModeChannelTypes returns nil for modes that do not filter channel types.
 func RelayModeChannelTypes(mode int) []int {
@@ -26,6 +30,9 @@ func RelayModeChannelTypes(mode int) []int {
 }
 
 func SupportsRelayMode(mode, channelType int) bool {
+	if !IsValid(channelType) {
+		return false
+	}
 	types := RelayModeChannelTypes(mode)
 	if len(types) == 0 {
 		return true
@@ -44,7 +51,7 @@ func SupportsResponses(channelType int) bool {
 
 func SupportsFastPricing(channelType int) bool {
 	switch channelType {
-	case OpenAI, OpenAICompatible, Custom, Azure, Anthropic:
+	case OpenAI, OpenAICompatible, Azure, Anthropic:
 		return true
 	default:
 		return false
@@ -59,7 +66,7 @@ const (
 
 func CachePricingType(channelType int, modelName string) string {
 	switch channelType {
-	case OpenAI, OpenAICompatible, Custom, Azure:
+	case OpenAI, OpenAICompatible, Azure:
 		return CachePricingOpenAI
 	case Gemini, GeminiOpenAICompatible:
 		return CachePricingRead
@@ -76,7 +83,7 @@ func CachePricingType(channelType int, modelName string) string {
 func SupportsRequestPricing(channelType int) bool {
 	// These adaptors validate the upstream terminal event before returning usage.
 	switch channelType {
-	case OpenAI, OpenAICompatible, Custom, Azure, Anthropic, Gemini, GeminiOpenAICompatible, VertextAI:
+	case OpenAI, OpenAICompatible, Azure, Anthropic, Gemini, GeminiOpenAICompatible, VertextAI:
 		return true
 	default:
 		return false
@@ -86,7 +93,7 @@ func SupportsRequestPricing(channelType int) bool {
 func SupportsContextPricing(channelType int) bool {
 	// These adaptors normalize input usage for context interval selection.
 	switch channelType {
-	case OpenAI, OpenAICompatible, Custom, Azure, Anthropic, Gemini, GeminiOpenAICompatible, VertextAI:
+	case OpenAI, OpenAICompatible, Azure, Anthropic, Gemini, GeminiOpenAICompatible, VertextAI:
 		return true
 	default:
 		return false
@@ -99,6 +106,9 @@ func SupportsTextRequestPrice(mode, channelType int) bool {
 }
 
 func ToAPIType(channelType int) int {
+	if !IsValid(channelType) {
+		return apitype.Dummy // No adaptor for invalid or retired channel types.
+	}
 	apiType := apitype.OpenAI
 	switch channelType {
 	case Anthropic:

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html"
 	"math"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -23,6 +24,8 @@ import (
 var (
 	ErrInsufficientBalance     = errors.New("用户余额不足")
 	ErrInsufficientTokenAmount = errors.New("令牌可用金额不足")
+	ErrUserUnavailable         = errors.New("用户状态不可用")
+	ErrWalletGroupMismatch     = errors.New("用户分组不可用，请刷新后重试")
 
 	errNegativeAmount     = errors.New("金额不能为负数")
 	errInvalidReservation = errors.New("无效的预扣记录")
@@ -57,14 +60,33 @@ func requireWalletWrite(result *gorm.DB) error {
 	return nil
 }
 
-// ReserveCharge commits the hold and its recovery record together, even when
-// the estimate is zero. Debit, completion and amount edits serialize on the payer.
+// ReserveCharge requires a real token belonging to the payer.
 func ReserveCharge(ctx context.Context, userID, tokenID int, amount money.Amount) (*ChargeReservation, error) {
+	return reserveCharge(ctx, userID, tokenID, nil, amount)
+}
+
+// ReserveWalletCharge reserves against the payer alone, rechecking the group
+// used to authorize and price the request under the payer's row lock.
+func ReserveWalletCharge(ctx context.Context, userID int, expectedGroup string, amount money.Amount) (*ChargeReservation, error) {
+	return reserveCharge(ctx, userID, 0, &expectedGroup, amount)
+}
+
+// Commit the hold and its recovery record together, even when the estimate is
+// zero. A nonnil expectedGroup selects wallet-only billing, never a missing token.
+func reserveCharge(ctx context.Context, userID, tokenID int, expectedGroup *string, amount money.Amount) (*ChargeReservation, error) {
 	if amount < 0 {
 		return nil, errNegativeAmount
 	}
-	if userID <= 0 || tokenID <= 0 {
+	walletOnly := expectedGroup != nil
+	if userID <= 0 || (!walletOnly && tokenID <= 0) || (walletOnly && tokenID != 0) {
 		return nil, gorm.ErrRecordNotFound
+	}
+	fields := []string{"id", "status", "balance"}
+	if walletOnly {
+		if strings.TrimSpace(*expectedGroup) == "" {
+			return nil, ErrWalletGroupMismatch
+		}
+		fields = append(fields, "group")
 	}
 	charge := RelayCharge{
 		ID: random.GetUUID(), Owner: random.GetUUID(), UserID: userID, TokenID: tokenID,
@@ -73,23 +95,31 @@ func ReserveCharge(ctx context.Context, userID, tokenID int, amount money.Amount
 	readyToCommit := false
 	err := walletTransaction(DB.WithContext(ctx), func(tx *gorm.DB) error {
 		var user User
-		if err := lockWalletRow(tx).Select("id", "status", "balance").Take(&user, "id = ?", userID).Error; err != nil {
+		if err := lockWalletRow(tx).Select(fields).Take(&user, "id = ?", userID).Error; err != nil {
 			return err
 		}
 		if user.Status != UserStatusEnabled {
-			return errors.New("用户状态不可用")
+			return ErrUserUnavailable
 		}
-		token, err := lockChargeToken(tx, userID, tokenID)
-		if err != nil {
-			return err
+		var token *Token
+		if walletOnly {
+			if user.Group != *expectedGroup {
+				return ErrWalletGroupMismatch
+			}
+		} else {
+			var err error
+			token, err = lockChargeToken(tx, userID, tokenID)
+			if err != nil {
+				return err
+			}
+			if token == nil {
+				return gorm.ErrRecordNotFound
+			}
+			if err := token.chargeStatus(helper.GetTimestamp()); err != nil {
+				return err
+			}
+			charge.Limited = !token.UnlimitedQuota
 		}
-		if token == nil {
-			return gorm.ErrRecordNotFound
-		}
-		if err := token.chargeStatus(helper.GetTimestamp()); err != nil {
-			return err
-		}
-		charge.Limited = !token.UnlimitedQuota
 		if user.Balance < amount {
 			return ErrInsufficientBalance
 		}
@@ -174,7 +204,7 @@ func applyRelayCharge(tx *gorm.DB, user *User, token *Token, charge RelayCharge,
 			return 0, err
 		}
 	}
-	// Deleting a key while a request is running must not strand its wallet hold.
+	// A wallet-only charge or a deleted key has no key ledger to update.
 	if token != nil {
 		updates := make(map[string]any, 3)
 		if charge.Limited && adjustment != 0 {

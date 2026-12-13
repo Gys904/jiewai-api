@@ -37,6 +37,19 @@ func Reserve(ctx context.Context, userID, tokenID int, amount money.Amount) (*Re
 	if err != nil {
 		return nil, err
 	}
+	return newReservation(ctx, handle, amount), nil
+}
+
+// ReserveWallet charges the account directly using its authorized group.
+func ReserveWallet(ctx context.Context, userID int, expectedGroup string, amount money.Amount) (*Reservation, error) {
+	handle, err := model.ReserveWalletCharge(ctx, userID, expectedGroup, amount)
+	if err != nil {
+		return nil, err
+	}
+	return newReservation(ctx, handle, amount), nil
+}
+
+func newReservation(ctx context.Context, handle *model.ChargeReservation, amount money.Amount) *Reservation {
 	model.NoteRelayReservation(ctx, amount)
 	upstream, cancelUpstream := context.WithCancel(ctx)
 	// Keep the lease until the handler has saved its outcome, even if the client
@@ -47,7 +60,7 @@ func Reserve(ctx context.Context, userID, tokenID int, amount money.Amount) (*Re
 	return &Reservation{
 		handle: handle, amount: amount, upstream: upstream, cancelUpstream: cancelUpstream,
 		stopRenewal: stopRenewal, renewalDone: done, leaseLost: lost,
-	}, nil
+	}
 }
 
 func renewLease(ctx context.Context, handle *model.ChargeReservation, cancelUpstream context.CancelFunc, done, lost chan<- struct{}) {

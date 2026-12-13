@@ -44,7 +44,7 @@ func TestAuditBodyProbePreservesRequest(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
-			c.Request = httptest.NewRequest(http.MethodPut, "/api/channel/", strings.NewReader(test.body))
+			c.Request = httptest.NewRequest(http.MethodPut, "/api/admin/channel/", strings.NewReader(test.body))
 			c.Request.ContentLength = -1
 			observedID := 0
 			probeAuditBody(c, func(value auditResourceID) { observedID = value.ID })

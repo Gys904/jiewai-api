@@ -26,17 +26,17 @@ export interface RedemptionBatch {
 }
 
 export const listRedemptions = (page: number, signal?: AbortSignal, pageSize?: number) =>
-  request<Redemption[] | null>('/api/redemption/', { query: { p: page, page_size: pageSize }, signal })
+  request<Redemption[] | null>('/api/admin/redemption/', { query: { p: page, page_size: pageSize }, signal })
 
 export const searchRedemptions = (keyword: string, signal?: AbortSignal) =>
-  request<Redemption[] | null>('/api/redemption/search', { query: { keyword }, signal })
+  request<Redemption[] | null>('/api/admin/redemption/search', { query: { keyword }, signal })
 
 export const getRedemption = (id: number, signal?: AbortSignal) =>
-  request<Redemption>(`/api/redemption/${id}`, { signal })
+  request<Redemption>(`/api/admin/redemption/${id}`, { signal })
 
 export async function createRedemptions({ name, amount, count }: RedemptionInput & { count: number }): Promise<RedemptionBatch> {
   // 批量生成可能写入一部分兑换码后失败。保留失败响应里的已生成兑换码。
-  const response = await fetch(`${import.meta.env.VITE_API_BASE ?? ''}/api/redemption/`, {
+  const response = await fetch(`${import.meta.env.VITE_API_BASE ?? ''}/api/admin/redemption/`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name, amount, count }),
@@ -57,9 +57,9 @@ export async function createRedemptions({ name, amount, count }: RedemptionInput
 }
 
 export const updateRedemption = (id: number, { name, amount }: RedemptionInput) =>
-  request<Redemption>('/api/redemption/', { method: 'PUT', body: { id, name, amount } })
+  request<Redemption>('/api/admin/redemption/', { method: 'PUT', body: { id, name, amount } })
 
 export const setRedemptionStatus = (id: number, status: typeof REDEMPTION_ENABLED | typeof REDEMPTION_DISABLED) =>
-  request<Redemption>('/api/redemption/', { method: 'PUT', query: { status_only: true }, body: { id, status } })
+  request<Redemption>('/api/admin/redemption/', { method: 'PUT', query: { status_only: true }, body: { id, status } })
 
-export const deleteRedemption = (id: number) => request(`/api/redemption/${id}`, { method: 'DELETE' })
+export const deleteRedemption = (id: number) => request(`/api/admin/redemption/${id}`, { method: 'DELETE' })

@@ -19,35 +19,41 @@ import (
 
 const (
 	bundledExecutable = "/jiewai-api"
-	launcherStateDir  = "/data/.jiewai-updates"
+	launcherStateRoot = "/data/.jiewai-updates"
 	sessionSecretEnv  = "SESSION_SECRET"
 	sessionSecretFile = "session-secret"
 	sessionSecretSize = 32
 )
 
-var (
-	errManagerRunning   = errors.New("another launcher already manages this update directory")
-	errStateUnavailable = errors.New("update state unavailable")
-)
+var errManagerRunning = errors.New("another launcher already manages this update directory")
 
 type stopSignal struct{ signal os.Signal }
 
 func (stop stopSignal) Error() string { return stop.signal.String() }
 
 type launcher struct {
-	ctx            context.Context
-	bundled        string
-	dir            string
-	args           []string
-	env            []string
-	sessionSecret  string
-	startupTimeout time.Duration
+	ctx                context.Context
+	bundled            string
+	dir                string
+	args               []string
+	env                []string
+	sessionSecret      string
+	startupTimeout     time.Duration
+	writeState         func(string, State) error
+	writeVerifiedState func(string, State) error
 }
 
 type application struct {
 	path string
 	info BuildInfo
 	pkg  *Package
+}
+
+type runningApp struct {
+	child   *childProcess
+	boot    bootRecord
+	state   State // last confirmed journal, retained in memory across IO errors
+	managed bool
 }
 
 // RunLauncher runs the Docker entrypoint and returns the app's exit status.
@@ -69,25 +75,25 @@ func RunLauncher(args []string) int {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	return launcher{
-		ctx: ctx, bundled: bundledExecutable, dir: launcherStateDir,
+		ctx: ctx, bundled: bundledExecutable, dir: fmt.Sprintf("%s-v%d", launcherStateRoot, Compatibility),
 		args: args, env: os.Environ(), startupTimeout: startupTimeout,
 	}.run()
 }
 
 func (l launcher) run() int {
 	if informationalArgs(l.args) {
-		return l.runUnmanaged(nil)
+		child, err := l.start(l.ctx, application{path: l.bundled}, false, startupControl{})
+		if err != nil {
+			return l.exitOnError(err)
+		}
+		return l.waitForExit(child)
 	}
 	if err := ensureStateDir(l.dir); err != nil {
-		return l.runUnmanaged(err)
+		return l.exitOnError(err)
 	}
 	lock, err := lockStateDir(l.dir)
-	if errors.Is(err, errManagerRunning) {
-		launcherLog("%v", err)
-		return 1
-	}
 	if err != nil {
-		return l.runUnmanaged(err)
+		return l.exitOnError(err)
 	}
 	defer lock.Close()
 	return l.runManaged()
@@ -107,69 +113,103 @@ func informationalArgs(args []string) bool {
 	return errors.Is(err, flag.ErrHelp) || (err == nil && (*help || *version))
 }
 
-func (l launcher) runUnmanaged(reason error) int {
-	if reason != nil {
-		launcherLog("managed updates disabled: %v", reason)
-	}
-	child, err := l.start(application{path: l.bundled}, false, "")
+func (l launcher) runManaged() int {
+	state, policy, err := l.startupSelection()
 	if err != nil {
 		return l.exitOnError(err)
 	}
-	return l.waitForExit(child)
-}
-
-func (l launcher) runManaged() int {
-	if err := l.loadSessionSecret(); err != nil {
-		return l.runUnmanaged(err)
-	}
-	info, err := inspectBuild(l.ctx, l.bundled, l.env)
-	if err != nil {
-		return l.runUnmanaged(err)
-	}
-	bundled := application{path: l.bundled, info: info}
-	state, err := ReadState(l.dir)
-	if err != nil {
-		return l.runUnmanaged(err)
-	}
-	if pendingJob(state.Job) {
-		state.Job = jobStatus(state.Job, StatusFailed, "升级在完成前中断，请重试")
-	}
-	// Publishing the initial state also checks that the filesystem supports
-	// atomic durable state writes before the app exposes the installer.
-	if err := WriteState(l.dir, state); err != nil {
-		return l.runUnmanaged(err)
-	}
-
-	current, child, err := l.startInitial(bundled, state)
-	for err == nil {
-		code := l.waitForExit(child)
-		if code != RestartExitCode || l.ctx.Err() != nil {
-			return code
-		}
-		state, err = ReadState(l.dir)
+	if err := l.loadSessionSecret(policy.managed); err != nil {
+		launcherLog("installer disabled: could not load a persistent session secret: %v", err)
+		policy.managed = false
+		l.sessionSecret, err = generateSessionSecret()
 		if err != nil {
-			return l.runUnmanaged(err)
+			return l.exitOnError(err)
 		}
-		if state.Job == nil || state.Job.Status != StatusRestarting {
-			launcherLog("app requested an update restart without a restarting job")
-			if pendingJob(state.Job) {
-				state.Job = jobStatus(state.Job, StatusFailed, "升级退出时缺少待安装版本")
-				err = WriteState(l.dir, state)
-				if err != nil {
-					return l.runUnmanaged(err)
-				}
-			}
+	}
+	var bundled application
+	if info, err := inspectBuild(l.ctx, l.bundled, l.env); err == nil {
+		bundled = application{path: l.bundled, info: info}
+	} else {
+		launcherLog("bundled executable failed verification: %v", err)
+	}
+	current, err := l.recover(state, bundled, policy, recoveryOutcome{})
+	for err == nil {
+		code := l.waitForExit(current.child)
+		if l.ctx.Err() != nil || !current.managed || code != RestartExitCode {
 			return code
 		}
-		current, child, err = l.tryUpdate(current, state)
-	}
-	if errors.Is(err, errStateUnavailable) {
-		return l.runUnmanaged(err)
+		state, readErr := ReadState(l.dir)
+		verified, verifyErr := readVerifiedState(l.dir)
+		if readErr != nil || verifyErr != nil || !verified.matches(state) || !current.ownsJournal(state) {
+			launcherLog("handoff records do not confirm the admitted app, recovering with installer disabled: %v", errors.Join(errStateUnavailable, readErr, verifyErr))
+			current, err = l.recover(current.state, bundled, recoveryPolicy{pairOnly: true}, recoveryOutcome{})
+			continue
+		}
+		if !matchesHandoff(state.Job, current.boot) {
+			launcherLog("ignoring restart exit without a matching durable job handoff")
+			current, err = l.recover(state, bundled, recoveryPolicy{managed: true}, recoveryOutcome{
+				status: StatusFailed, message: "升级退出时没有匹配的交接任务。",
+			})
+			continue
+		}
+		current, err = l.tryUpdate(state, bundled)
 	}
 	return l.exitOnError(err)
 }
 
-func (l *launcher) loadSessionSecret() error {
+func (l launcher) startupSelection() (State, recoveryPolicy, error) {
+	state, journalErr := ReadState(l.dir)
+	verified, verifiedErr := readVerifiedState(l.dir)
+	if verifiedErr == nil {
+		if journalErr == nil && verified.matches(state) {
+			return state, recoveryPolicy{initial: true, managed: true, pairOnly: state.proposal != nil}, nil
+		}
+		launcherLog("installer disabled: journal does not confirm the verified checkpoint: %v", errors.Join(errStateUnavailable, journalErr))
+		return State{Active: verified.Active, Previous: verified.Previous, boot: &verified.Boot}, recoveryPolicy{pairOnly: true}, nil
+	}
+
+	// Before the first confirmed bundle boot, a proposal (or a final journal
+	// written just before the checkpoint) can exist without any cached build.
+	// Do not infer a new installation from a missing journal alone.
+	if errors.Is(verifiedErr, os.ErrNotExist) && journalErr == nil && bundleBootstrap(state) {
+		cached, err := hasCachedPackages(l.dir)
+		if err != nil {
+			journalErr = err
+		} else if !cached {
+			return state, recoveryPolicy{initial: state.boot == nil && state.proposal == nil, managed: true}, nil
+		}
+	}
+	return State{}, recoveryPolicy{}, fmt.Errorf("no trustworthy update checkpoint; restore the confirmed records or recover the installation manually: %w",
+		errors.Join(errStateUnavailable, verifiedErr, journalErr))
+}
+
+func bundleBootstrap(state State) bool {
+	return state.Active == nil && state.Previous == nil && state.Job == nil &&
+		(state.boot == nil || state.boot.valid()) &&
+		(state.proposal == nil || (state.proposal.Package == nil && state.proposal.bootRecord.valid()))
+}
+
+func (app runningApp) ownsJournal(state State) bool {
+	return state.boot != nil && *state.boot == app.boot && state.proposal == nil &&
+		samePackage(state.Active, app.state.Active) && samePackage(state.Previous, app.state.Previous)
+}
+
+func matchesHandoff(job *Job, boot bootRecord) bool {
+	return job != nil && job.Status == StatusRestarting && job.FromVersion == boot.Version &&
+		validIdentity(boot.ID) && validIdentity(job.ID) && job.originBoot == boot.ID &&
+		job.handoff != nil && job.handoff.JobID == job.ID && job.handoff.BootID == boot.ID &&
+		validCandidate(job, boot.Version)
+}
+
+func generateSessionSecret() (string, error) {
+	var random [sessionSecretSize]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(random[:]), nil
+}
+
+func (l *launcher) loadSessionSecret(allowCreate bool) error {
 	for i := len(l.env) - 1; i >= 0; i-- {
 		if value, ok := strings.CutPrefix(l.env[i], sessionSecretEnv+"="); ok {
 			if value != "" && value != "random_string" {
@@ -181,12 +221,12 @@ func (l *launcher) loadSessionSecret() error {
 
 	path := filepath.Join(l.dir, sessionSecretFile)
 	secret, err := readPrivateFile(path, sessionSecretSize*2)
-	if errors.Is(err, os.ErrNotExist) {
-		random := make([]byte, sessionSecretSize)
-		if _, err := rand.Read(random); err != nil {
-			return err
+	if allowCreate && errors.Is(err, os.ErrNotExist) {
+		generated, generateErr := generateSessionSecret()
+		if generateErr != nil {
+			return generateErr
 		}
-		secret = []byte(hex.EncodeToString(random))
+		secret = []byte(generated)
 		err = atomicWrite(path, 0o600, func(writer io.Writer) error {
 			_, err := writer.Write(secret)
 			return err
@@ -205,126 +245,167 @@ func (l *launcher) loadSessionSecret() error {
 	return nil
 }
 
-func (l launcher) buildApplication(pkg Package) (application, error) {
-	info, err := verifyBuild(l.ctx, l.dir, pkg, l.env)
+func (l launcher) buildApplication(bundled application, pkg *Package) (application, error) {
+	if pkg == nil {
+		if bundled.path == "" {
+			return application{}, errors.New("no verified bundled executable")
+		}
+		return bundled, nil
+	}
+	info, err := verifyBuild(l.ctx, l.dir, *pkg, l.env)
 	if err != nil {
 		return application{}, err
 	}
-	return application{path: packagePath(l.dir, pkg), info: info, pkg: &pkg}, nil
+	return application{path: packagePath(l.dir, *pkg), info: info, pkg: pkg}, nil
 }
 
-func (l launcher) startInitial(bundled application, state State) (application, *childProcess, error) {
-	if state.Active == nil || !IsNewer(state.Active.Version, bundled.info.Version) {
-		child, err := l.start(bundled, true, "")
-		return bundled, child, err
+func (l launcher) tryUpdate(state State, bundled application) (runningApp, error) {
+	state.Job = jobStatus(state.Job, StatusVerifying, "")
+	failure := recoveryOutcome{status: StatusFailed}
+	if err := l.saveState(state); err != nil {
+		launcherLog("could not record verification of %s: %v", state.Job.TargetVersion, err)
+		failure.message = jobWriteFailedMessage
+		return l.recover(state, bundled, recoveryPolicy{managed: true}, failure)
 	}
-	active, err := l.buildApplication(*state.Active)
+	candidate, err := l.buildApplication(bundled, state.Job.Package)
+	if err != nil {
+		launcherLog("update package %s failed verification: %v", state.Job.TargetVersion, err)
+		failure.message = "待安装程序未通过完整性或兼容性验证。"
+		return l.recover(state, bundled, recoveryPolicy{managed: true}, failure)
+	}
+	result := state
+	result.Active, result.Previous = candidate.pkg, state.Active
+	result.Job = jobStatus(state.Job, StatusSucceeded, "")
+	current, err := l.startChecked(candidate, true, &bootCommit{before: state, after: result})
 	if err == nil {
-		var child *childProcess
-		child, err = l.startChecked(active)
-		// A committed app can accept a new update as soon as it serves HTTP.
-		if err == nil {
-			return active, child, nil
-		}
-		var exited *startupExitError
-		if errors.As(err, &exited) && exited.code == RestartExitCode && l.ctx.Err() == nil {
-			return active, child, nil
-		}
+		return current, nil
 	}
-	if l.ctx.Err() != nil {
-		return application{}, nil, l.ctx.Err()
+	launcherLog("update to %s did not complete startup: %v", state.Job.TargetVersion, err)
+	if errors.Is(err, errStateUnavailable) {
+		failure.message = jobWriteFailedMessage
+	} else {
+		failure.status, failure.message = StatusRolledBack, "新版本未通过启动验证，已恢复可用版本。"
 	}
-	launcherLog("active version %s failed startup: %v", state.Active.Version, err)
-
-	fallback := bundled
-	var fallbackChild *childProcess
-	previous := state.Previous
-	if previous != nil && IsNewer(previous.Version, bundled.info.Version) && IsNewer(state.Active.Version, previous.Version) {
-		app, err := l.buildApplication(*previous)
-		if err == nil {
-			fallbackChild, err = l.startChecked(app)
-		}
-		if err == nil {
-			fallback = app
-		} else {
-			// startChecked has reaped any child whose startup check failed.
-			fallbackChild = nil
-			launcherLog("previous version %s failed startup: %v", previous.Version, err)
-		}
-	}
-	if l.ctx.Err() != nil {
-		if fallbackChild != nil {
-			l.waitForExit(fallbackChild)
-		}
-		return application{}, nil, l.ctx.Err()
-	}
-	if state.Job == nil || state.Job.TargetVersion == state.Active.Version || state.Job.Status != StatusFailed {
-		job := &Job{FromVersion: fallback.info.Version, TargetVersion: state.Active.Version, Package: state.Active}
-		state.Job = jobStatus(job, StatusRolledBack, "当前版本启动验证失败，已选择先前版本")
-	}
-	state.Active, state.Previous = fallback.pkg, nil
-	if err := WriteState(l.dir, state); err != nil {
-		if fallbackChild != nil {
-			l.stopTrial(fallbackChild)
-		}
-		return application{}, nil, fmt.Errorf("%w: %w", errStateUnavailable, err)
-	}
-	if fallbackChild != nil {
-		return fallback, fallbackChild, nil
-	}
-	child, err := l.start(bundled, true, "")
-	return bundled, child, err
+	return l.recover(state, bundled, recoveryPolicy{managed: true}, failure)
 }
 
-func (l launcher) tryUpdate(current application, state State) (application, *childProcess, error) {
-	job := state.Job
-	if job.Package == nil || job.Package.Version != job.TargetVersion ||
-		normalizeReportedVersion(job.FromVersion) != current.info.Version ||
-		!IsNewer(job.TargetVersion, current.info.Version) {
-		return l.resume(current, state, StatusFailed, "待安装版本与当前运行版本不匹配", errors.New("invalid update handoff"))
-	}
-	state.Job = jobStatus(job, StatusVerifying, "")
-	if err := WriteState(l.dir, state); err != nil {
-		return application{}, nil, fmt.Errorf("%w: %w", errStateUnavailable, err)
-	}
+type recoveryOutcome struct{ status, message string }
 
-	candidate, err := l.buildApplication(*job.Package)
-	if err != nil {
-		return l.resume(current, state, StatusFailed, "待安装程序未通过完整性或兼容性验证", err)
-	}
-	child, err := l.startChecked(candidate)
-	if err != nil {
-		return l.resume(current, state, StatusRolledBack, "新版本启动验证失败，已选择先前版本", err)
-	}
-	if l.ctx.Err() != nil {
-		l.waitForExit(child)
-		return application{}, nil, l.ctx.Err()
-	}
-
-	committed := state
-	committed.Active, committed.Previous = candidate.pkg, current.pkg
-	committed.Job = jobStatus(state.Job, StatusSucceeded, "")
-	if err := WriteState(l.dir, committed); err != nil {
-		l.stopTrial(child)
-		return l.resume(current, state, StatusFailed, "无法保存新版本状态", err)
-	}
-	if err := prunePackages(l.ctx, l.dir); err != nil {
-		launcherLog("remove unused packages: %v", err)
-	}
-	return candidate, child, nil
+type recoveryPolicy struct {
+	initial, managed bool
+	pairOnly         bool
 }
 
-func (l launcher) resume(current application, state State, status, message string, cause error) (application, *childProcess, error) {
-	if l.ctx.Err() != nil {
-		return application{}, nil, l.ctx.Err()
+// recover rechecks the verified pair and, in normal recovery, may also try the
+// bundled executable. Only a normal fresh/newer bundle may initialize storage.
+// Failed selections never clear either verified pointer or report a rollback.
+func (l launcher) recover(base State, bundled application, policy recoveryPolicy, outcome recoveryOutcome) (runningApp, error) {
+	initializeBundle := policy.initial && !policy.pairOnly && prefersBundled(base, bundled)
+	choices := []*Package{base.Active}
+	if base.Previous != nil {
+		choices = append(choices, base.Previous)
 	}
-	launcherLog("update to %s: %v", state.Job.TargetVersion, cause)
-	state.Job = jobStatus(state.Job, status, message)
-	if err := WriteState(l.dir, state); err != nil {
-		return application{}, nil, fmt.Errorf("%w: %w", errStateUnavailable, err)
+	if !policy.pairOnly {
+		choices = append(choices, nil)
+	} else if base.Active == nil && (base.boot == nil || bundled.info.Version != base.boot.Version) {
+		// A different image is not the bundled build named by the checkpoint.
+		choices = choices[1:]
 	}
-	child, err := l.start(current, true, "")
-	return current, child, err
+	if initializeBundle {
+		choices = append([]*Package{nil}, choices...)
+	}
+	seen := make(map[string]bool, len(choices))
+	for i, pkg := range choices {
+		if err := l.ctx.Err(); err != nil {
+			return runningApp{}, err
+		}
+		key, version := "", bundled.info.Version
+		if pkg != nil {
+			key, version = pkg.SHA256, pkg.Version
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		app, err := l.buildApplication(bundled, pkg)
+		if err != nil {
+			launcherLog("cannot start %s: %v", version, err)
+			continue
+		}
+		readOnly := !(i == 0 && initializeBundle)
+		var commit *bootCommit
+		if policy.managed {
+			result := recoveryState(base, app, !readOnly, outcome)
+			commit = &bootCommit{before: base, after: result}
+		}
+		current, err := l.startChecked(app, readOnly, commit)
+		if policy.managed && errors.Is(err, errStateUnavailable) {
+			// Retry the very same build with the same checks, not an unchecked
+			// downgraded bundle. The degraded child cannot write the journal.
+			launcherLog("recovering %s with installer disabled: %v", version, err)
+			policy.managed = false
+			current, err = l.startChecked(app, true, nil)
+		}
+		if err == nil {
+			return current, nil
+		}
+		launcherLog("app %s failed startup: %v", version, err)
+	}
+	return runningApp{}, errors.New("no verified app completed startup")
+}
+
+func prefersBundled(state State, bundled application) bool {
+	if bundled.path == "" || state.proposal != nil || pendingJob(state.Job) {
+		return false
+	}
+	if state.Active != nil {
+		return IsNewer(bundled.info.Version, state.Active.Version)
+	}
+	if state.boot != nil {
+		return IsNewer(bundled.info.Version, state.boot.Version)
+	}
+	return state.Job == nil && state.Previous == nil
+}
+
+func recoveryState(base State, app application, normalBundle bool, outcome recoveryOutcome) State {
+	result := base
+	if !samePackage(base.Active, app.pkg) {
+		result.Active, result.Previous = app.pkg, nil
+		if normalBundle {
+			result.Previous = base.Active
+		}
+	}
+	if job := base.Job; job != nil {
+		switch {
+		case pendingJob(job) && outcome.status != "":
+			result.Job = jobStatus(job, outcome.status, outcome.message)
+		case pendingJob(job):
+			result.Job = jobStatus(job, StatusFailed, "升级在完成前中断，请重试。")
+		case !normalBundle && job.Status == StatusSucceeded && samePackage(job.Package, base.Active) &&
+			!samePackage(base.Active, app.pkg):
+			result.Job = jobStatus(job, StatusRolledBack, "当前版本启动验证失败，已恢复可用版本。")
+		}
+	}
+	return result
+}
+
+func (l launcher) saveState(state State) error {
+	write := l.writeState
+	if write == nil {
+		write = WriteState
+	}
+	if err := write(l.dir, state); err != nil {
+		return errors.Join(errStateUnavailable, err)
+	}
+	return nil
+}
+
+func (l launcher) saveVerifiedState(state State) error {
+	write := l.writeVerifiedState
+	if write == nil {
+		write = writeVerifiedState
+	}
+	return write(l.dir, state)
 }
 
 func (l launcher) exitOnError(err error) int {
@@ -335,26 +416,6 @@ func (l launcher) exitOnError(err error) int {
 	}
 	launcherLog("%v", err)
 	return 1
-}
-
-func pendingJob(job *Job) bool {
-	if job == nil {
-		return false
-	}
-	switch job.Status {
-	case StatusDownloading, StatusRestarting, StatusVerifying:
-		return true
-	default:
-		return false
-	}
-}
-
-func jobStatus(job *Job, status, message string) *Job {
-	updated := *job
-	updated.Status = status
-	updated.Error = message
-	updated.UpdatedAt = time.Now().Unix()
-	return &updated
 }
 
 func launcherLog(format string, args ...any) {

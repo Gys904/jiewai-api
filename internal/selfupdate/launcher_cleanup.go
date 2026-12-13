@@ -14,6 +14,15 @@ import (
 var errLockBusy = errors.New("update lock already held")
 
 func prunePackages(ctx context.Context, dir string) error {
+	if ctx.Err() != nil {
+		return nil
+	}
+	if err := checkStateDir(dir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
 	lock, err := lockPackageFiles(dir, true)
 	if errors.Is(err, errLockBusy) {
 		return nil
@@ -24,24 +33,26 @@ func prunePackages(ctx context.Context, dir string) error {
 	if lock != nil {
 		defer lock.Close()
 	}
+	// StagePackage uses the same lock. Without both confirmed records there is
+	// no reliable list of references, even when the journal looks empty.
 	state, err := ReadState(dir)
-	if err != nil {
-		return err
+	if err != nil || state.proposal != nil {
+		return nil
 	}
-	// The child serializes update jobs and takes the package lock before staging.
-	// If it was already downloading when we took the lock, its package may
-	// exist even though the job has not recorded its digest yet.
-	if state.Job != nil && state.Job.Status == StatusDownloading {
+	verified, err := readVerifiedState(dir)
+	if err != nil || !verified.matches(state) {
 		return nil
 	}
 	keep := make(map[string]bool, 3)
-	for _, pkg := range []*Package{state.Active, state.Previous} {
+	reference := func(pkg *Package) {
 		if pkg != nil {
 			keep[packageFileName(pkg.SHA256)] = true
 		}
 	}
-	if pendingJob(state.Job) && state.Job.Package != nil {
-		keep[packageFileName(state.Job.Package.SHA256)] = true
+	reference(state.Active)
+	reference(state.Previous)
+	if state.Job != nil {
+		reference(state.Job.Package)
 	}
 
 	entries, err := os.ReadDir(dir)
@@ -54,7 +65,9 @@ func prunePackages(ctx context.Context, dir string) error {
 		if ctx.Err() != nil {
 			break
 		}
-		if !cachedPackageName(entry.Name()) || keep[entry.Name()] || !entry.Type().IsRegular() {
+		name := entry.Name()
+		staging := stagingPackageName(name)
+		if (!staging && !cachedPackageName(name)) || keep[name] || !entry.Type().IsRegular() {
 			continue
 		}
 		info, err := entry.Info()
@@ -62,7 +75,9 @@ func prunePackages(ctx context.Context, dir string) error {
 			cleanupErr = errors.Join(cleanupErr, err)
 			continue
 		}
-		if !isPrivateRegularFile(info) || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o500) {
+		mode := info.Mode().Perm()
+		if !isPrivateRegularFile(info) ||
+			(runtime.GOOS != "windows" && mode != 0o500 && !(staging && mode == 0o600)) {
 			continue
 		}
 		if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
@@ -77,6 +92,21 @@ func prunePackages(ctx context.Context, dir string) error {
 	return cleanupErr
 }
 
+// hasCachedPackages checks for evidence of a published managed executable.
+// Even a damaged file at a cache path rules out initializing a fresh bundle.
+func hasCachedPackages(dir string) (bool, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		if cachedPackageName(entry.Name()) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func cachedPackageName(name string) bool {
 	digest, ok := strings.CutPrefix(name, packagePrefix)
 	digest = strings.TrimSuffix(digest, ".exe")
@@ -85,4 +115,18 @@ func cachedPackageName(name string) bool {
 	}
 	_, err := hex.DecodeString(digest)
 	return err == nil
+}
+
+func stagingPackageName(name string) bool {
+	// Match only the private temporary names used by atomicWrite/CreateTemp.
+	suffix, ok := strings.CutPrefix(name, stagingPrefix)
+	if !ok || len(suffix) == 0 || len(suffix) > 10 {
+		return false
+	}
+	for i := range suffix {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return false
+		}
+	}
+	return true
 }

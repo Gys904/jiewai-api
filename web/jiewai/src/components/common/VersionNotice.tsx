@@ -11,7 +11,7 @@ export function VersionNotice() {
   const [dismissed, setDismissed] = useState<string>()
   const version = status?.version?.trim()
 
-  if (!buildVersion || !version || version === buildVersion || version === 'v0.0.0' || version === dismissed) return null
+  if (!buildVersion || !version || version === buildVersion || version === dismissed) return null
 
   return (
     <div className='bg-background px-5 py-3 text-foreground'>

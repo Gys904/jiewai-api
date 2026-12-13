@@ -48,11 +48,8 @@ type tokenModelScopeEdit struct {
 
 func (request tokenWriteRequest) parseModelScope() (tokenModelScopeEdit, error) {
 	if !request.ModelScope.present {
-		if request.ModelGroupIDs.present || request.ExpectedModels.present {
+		if request.Models.present || request.ModelGroupIDs.present || request.ExpectedModels.present {
 			return tokenModelScopeEdit{}, errInvalidTokenModelScope
-		}
-		if request.Models.present {
-			return tokenModelScopeEdit{mode: "legacy", models: request.Models.value}, nil
 		}
 		return tokenModelScopeEdit{}, nil
 	}
@@ -117,12 +114,6 @@ func (edit tokenModelScopeEdit) apply(ctx context.Context, token *model.Token) (
 		return false, nil
 	case "all":
 		return setTokenModelScope(token, nil, nil), nil
-	case "legacy":
-		// Older clients may echo the saved CSV while editing other token fields.
-		if edit.models != nil && *edit.models != "" && sameTokenModels(token.Models, edit.models) {
-			return false, nil
-		}
-		return setTokenModelScope(token, edit.models, nil), nil
 	case "groups":
 		return edit.applyGroups(ctx, token)
 	case "models":

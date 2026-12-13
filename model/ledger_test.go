@@ -203,6 +203,111 @@ func TestReserveChargeSerializesCompetingFunds(t *testing.T) {
 	}
 }
 
+func (rows ledgerTestRows) reserveWallet(t *testing.T, ctx context.Context, amount money.Amount) *ChargeReservation {
+	t.Helper()
+	hold, err := ReserveWalletCharge(ctx, rows.user.Id, rows.user.Group, amount)
+	if err != nil || hold == nil {
+		t.Fatalf("reserve wallet %s = %v, %v", amount, hold, err)
+	}
+	return hold
+}
+
+func hideLedgerTestTokens(t *testing.T) func() {
+	t.Helper()
+	// Even a lookup for id=0 would fail. Put the unrelated key back afterwards
+	// to verify its amounts alongside the wallet and channel totals.
+	ledgerTestExec(t, "ALTER TABLE tokens RENAME TO fixture_tokens")
+	return func() { ledgerTestExec(t, "ALTER TABLE fixture_tokens RENAME TO tokens") }
+}
+
+func TestReserveWalletChargeRequiresCurrentAccount(t *testing.T) {
+	ctx := context.Background()
+	rows := newLedgerTestRows(t, 100, 80, false)
+	oldGroup := rows.user.Group
+	const currentGroup = "wallet-chat"
+	if err := DB.Model(&rows.user).UpdateColumn("group", currentGroup).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		group  string
+		amount money.Amount
+		want   error
+	}{
+		{"", 0, ErrWalletGroupMismatch},
+		{" \t", 10, ErrWalletGroupMismatch},
+		{oldGroup, 10, ErrWalletGroupMismatch},
+		{"WALLET-CHAT", 0, ErrWalletGroupMismatch},
+		{currentGroup, 101, ErrInsufficientBalance},
+		{currentGroup, -1, errNegativeAmount},
+	} {
+		if got, err := ReserveWalletCharge(ctx, rows.user.Id, tc.group, tc.amount); got != nil || !errors.Is(err, tc.want) {
+			t.Errorf("reserve with group %q and amount %s = %v, %v; want %v", tc.group, tc.amount, got, err, tc.want)
+		}
+	}
+	if err := DB.Model(&rows.user).UpdateColumn("status", UserStatusDisabled).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ReserveWalletCharge(ctx, rows.user.Id, currentGroup, 0); got != nil || !errors.Is(err, ErrUserUnavailable) {
+		t.Fatalf("disabled account admitted a hold: %v, %v", got, err)
+	}
+	rows.assertAmounts(t, ledgerTestAmounts{balance: 100, remaining: 80})
+	var count int64
+	if err := DB.Model(&RelayCharge{}).Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("rejected reservations left %d holds, %v; want none", count, err)
+	}
+}
+
+func TestWalletChargeSettlementAndRefundWithoutTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		balance, held, actual money.Amount
+		settle                bool
+	}{
+		{"zero hold at zero balance", 0, 0, 1, true},
+		{"positive hold with unused funds", 100, 50, 35, true},
+		{"refund", 100, 50, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			rows := newLedgerTestRows(t, tc.balance, 5, false)
+			restoreTokens := hideLedgerTestTokens(t)
+			hold := rows.reserveWallet(t, ctx, tc.held)
+			charge := ledgerTestChargeByID(t, hold.state.record.ID)
+			if charge.TokenID != 0 || charge.Limited || charge.HeldAmount != tc.held || charge.Status != relayChargeHeld || charge.Owner == "" {
+				t.Fatalf("invalid wallet-only hold: %+v", charge)
+			}
+			if balance, err := GetUserBalance(rows.user.Id); err != nil || balance != tc.balance-tc.held {
+				t.Fatalf("wallet after hold = %s, %v; want %s", balance, err, tc.balance-tc.held)
+			}
+			want := ledgerTestAmounts{balance: tc.balance, remaining: 5}
+			if tc.settle {
+				if err := hold.Settle(ctx, tc.actual, rows.channel.Id); err != nil {
+					t.Fatal(err)
+				}
+				if applied, err := hold.CommitSettlement(ctx); applied || err != nil {
+					t.Fatalf("settlement replay = %t, %v; want already applied", applied, err)
+				}
+				if err := hold.Refund(ctx); !errors.Is(err, errChargeCompleted) {
+					t.Fatalf("refund after settlement = %v; want completed charge", err)
+				}
+				want.balance -= tc.actual
+				want.userSpent, want.channelSpent, want.requests = tc.actual, tc.actual, 1
+			} else {
+				for i := 0; i < 2; i++ {
+					if err := hold.Refund(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if charge := ledgerTestChargeByID(t, charge.ID); charge.Status != relayChargeRefunded {
+					t.Fatalf("wallet refund status = %s", charge.Status)
+				}
+			}
+			restoreTokens()
+			rows.assertAmounts(t, want)
+		})
+	}
+}
+
 func TestChargeReservationSettlesActualAmount(t *testing.T) {
 	for _, tt := range []struct {
 		name                         string

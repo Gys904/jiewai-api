@@ -6,22 +6,23 @@ import { AppLayout } from '../layouts/AppLayout'
 import { PublicLayout } from '../layouts/PublicLayout'
 import { AboutPage } from '../pages/about'
 import { LoginPage } from '../pages/auth/login'
-import { GitHubOAuthPage, LarkOAuthPage } from '../pages/auth/oauth'
+import { GitHubOAuthPage, GoogleOAuthPage } from '../pages/auth/oauth'
 import { DEFAULT_LANDING, PERSONAL_SETTINGS } from '../pages/auth/redirect'
 import { RegisterPage } from '../pages/auth/register'
 import { PasswordResetConfirmPage, PasswordResetPage } from '../pages/auth/reset'
-import { ChatPage } from '../pages/chat'
 import { HomePage } from '../pages/home'
+import { ModelsPage } from '../pages/models'
 import { NotFoundPage } from '../pages/not-found'
 import {
   ADMIN_AUDIT_PATH, ADMIN_CHANNEL_PATH, ADMIN_MODEL_PATH, ADMIN_QUOTA_LOG_PATH, ADMIN_REDEMPTION_PATH,
   ADMIN_SETTING_PATH, ADMIN_TEST_LOG_PATH, ADMIN_USAGE_LOG_PATH, ADMIN_USER_PATH, DEFAULT_ADMIN_SETTING_PATH,
-  LEGACY_TEST_LOG_PATH, LOG_PATH, QUOTA_LOG_PATH, SECURITY_LOG_PATH, TOPUP_PATH, USAGE_LOG_PATH,
+  QUOTA_LOG_PATH, SECURITY_LOG_PATH, TOPUP_PATH, USAGE_LOG_PATH,
 } from './consolePaths'
 import { RequireAuth } from './RequireAuth'
 
 const ChannelPage = lazy(() => import('../pages/channel').then(({ ChannelPage }) => ({ default: ChannelPage })))
 const ChannelDrawer = lazy(() => import('../pages/channel').then(({ ChannelDrawer }) => ({ default: ChannelDrawer })))
+const ChatPage = lazy(() => import('../pages/chat').then(({ ChatPage }) => ({ default: ChatPage })))
 const DashboardPage = lazy(() => import('../pages/dashboard').then(({ DashboardPage }) => ({ default: DashboardPage })))
 const AuditPage = lazy(() => import('../pages/log/AuditPage').then(({ AuditPage }) => ({ default: AuditPage })))
 const LogPage = lazy(() => import('../pages/log').then(({ LogPage }) => ({ default: LogPage })))
@@ -37,40 +38,9 @@ const TopUpPage = lazy(() => import('../pages/topup').then(({ TopUpPage }) => ({
 const UserPage = lazy(() => import('../pages/user').then(({ UserPage }) => ({ default: UserPage })))
 const UserDialog = lazy(() => import('../pages/user/UserForm').then(({ UserDialog }) => ({ default: UserDialog })))
 
-function LegacySettingsRedirect() {
-  const { user } = useAuth()
-  const { search, hash, state } = useLocation()
-  const params = new URLSearchParams(search)
-  const tab = params.get('tab')
-  params.delete('tab')
-
-  let pathname = PERSONAL_SETTINGS
-  if (tab !== 'personal' && (user?.role ?? 0) >= ROLE_ROOT) {
-    if (tab === 'operation') pathname = `${ADMIN_SETTING_PATH}/billing`
-    else if (tab === 'system') pathname = `${ADMIN_SETTING_PATH}/access`
-    else pathname = DEFAULT_ADMIN_SETTING_PATH
-  }
-
-  return <Navigate to={{ pathname, search: params.size ? `?${params}` : '', hash }} state={state} replace />
-}
-
 function RedirectWithLocation({ to }: { to: string }) {
   const { search, hash, state } = useLocation()
   return <Navigate to={{ pathname: to, search, hash }} state={state} replace />
-}
-
-const legacyAdminRoutes = [
-  ['/channel', ADMIN_CHANNEL_PATH],
-  ['/model', ADMIN_MODEL_PATH],
-  ['/user', ADMIN_USER_PATH],
-  ['/setting', ADMIN_SETTING_PATH],
-  [`${TOPUP_PATH}/redemption`, ADMIN_REDEMPTION_PATH],
-  ['/redemption', ADMIN_REDEMPTION_PATH],
-] as const
-
-function LegacyAdminRedirect({ from, to }: { from: string; to: string }) {
-  const { pathname } = useLocation()
-  return <RedirectWithLocation to={`${to}${pathname.slice(from.length)}`} />
 }
 
 export function AppRoutes() {
@@ -95,11 +65,12 @@ export function AppRoutes() {
       <Routes>
         <Route element={<PublicLayout />}>
           <Route index element={<HomePage />} />
+          <Route path='models' element={<ModelsPage />} />
           <Route path='about' element={<AboutPage />} />
-          <Route path='chat' element={<ChatPage />} />
         </Route>
         <Route element={<RequireAuth><AppLayout /></RequireAuth>}>
           <Route path='dashboard' element={<DashboardPage />} />
+          <Route path='chat' element={<ChatPage />} />
           <Route path='token' element={<TokenPage />}>
             <Route path='add' element={<TokenDialog />} />
             <Route path='edit/:id' element={<TokenDialog />} />
@@ -113,17 +84,10 @@ export function AppRoutes() {
               </Route>
             </Route>
           </Route>
-          <Route path={LOG_PATH} element={<RedirectWithLocation to={USAGE_LOG_PATH} />} />
           <Route path={USAGE_LOG_PATH} element={<LogPage kind='usage' scope='self' />} />
           <Route path={QUOTA_LOG_PATH} element={<LogPage kind='quota' scope='self' />} />
           <Route path={SECURITY_LOG_PATH} element={<AuditPage scope='self' />} />
-          <Route path={LEGACY_TEST_LOG_PATH} element={<RedirectWithLocation to={ADMIN_TEST_LOG_PATH} />} />
           <Route path={PERSONAL_SETTINGS} element={<ProfilePage />} />
-          <Route path='user/edit' element={<RedirectWithLocation to={PERSONAL_SETTINGS} />} />
-          <Route path='setting' element={<LegacySettingsRedirect />} />
-          {legacyAdminRoutes.map(([from, to]) => (
-            <Route key={from} path={`${from}/*`} element={<LegacyAdminRedirect from={from} to={to} />} />
-          ))}
           <Route element={<RequireAuth minRole={ROLE_ROOT}><Outlet /></RequireAuth>}>
             <Route path={ADMIN_SETTING_PATH} element={<RedirectWithLocation to={DEFAULT_ADMIN_SETTING_PATH} />} />
             <Route path={`${ADMIN_SETTING_PATH}/:section`} element={<SettingPage />} />
@@ -149,7 +113,7 @@ export function AppRoutes() {
         <Route path='reset' element={<PasswordResetPage />} />
         <Route path='user/reset' element={<PasswordResetConfirmPage />} />
         <Route path='oauth/github' element={<GitHubOAuthPage />} />
-        <Route path='oauth/lark' element={<LarkOAuthPage />} />
+        <Route path='oauth/google' element={<GoogleOAuthPage />} />
         <Route path='*' element={<NotFoundPage />} />
       </Routes>
     </Suspense>

@@ -2,8 +2,6 @@ package controller
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -69,20 +67,31 @@ func TestAuditLogEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	owner := model.User{Username: "auditowner", Role: model.RoleCommonUser, Password: hash, AccessToken: "audit-owner-fixture-token", AffCode: "au01"}
-	admin := model.User{Username: "auditadmin", Role: model.RoleAdminUser, Password: hash, AccessToken: "audit-admin-fixture-token", AffCode: "au02"}
-	root := model.User{Username: "auditroot", Role: model.RoleRootUser, Password: hash, AccessToken: "audit-root-fixture-token", AffCode: "au03"}
+	owner := model.User{Username: "auditowner", Role: model.RoleCommonUser, Password: hash, AffCode: "au01"}
+	admin := model.User{Username: "auditadmin", Role: model.RoleAdminUser, Password: hash, AffCode: "au02"}
+	root := model.User{Username: "auditroot", Role: model.RoleRootUser, Password: hash, AffCode: "au03"}
 	for _, user := range []*model.User{&owner, &admin, &root} {
 		if err := db.Create(user).Error; err != nil {
 			t.Fatal(err)
 		}
 	}
+	issueSystemToken := func(userID int) model.SystemToken {
+		t.Helper()
+		token, err := model.CreateSystemToken(userID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+	ownerToken := issueSystemToken(owner.Id)
+	adminToken := issueSystemToken(admin.Id)
+	rootToken := issueSystemToken(root.Id)
 
 	engine := gin.New()
 	engine.Use(middleware.RequestId(), sessions.Sessions("session", cookie.NewStore([]byte("audit-isolated-cookie-fixture"))))
 	api := engine.Group("/api", gzip.Gzip(gzip.DefaultCompression), middleware.Audit())
 	api.POST("/user/login", Login)
-	api.GET("/oauth/oidc", func(c *gin.Context) {
+	api.POST("/oauth/google", func(c *gin.Context) {
 		middleware.NoteOAuthAuditUser(c, &owner)
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": "fixture reason"})
 	})
@@ -90,11 +99,12 @@ func TestAuditLogEndpoints(t *testing.T) {
 	api.POST("/user/system_tokens", middleware.UserAuth(), middleware.RequireUserSession, AddSystemToken)
 	api.DELETE("/user/system_tokens/:id", middleware.UserAuth(), middleware.RequireUserSession, DeleteSystemToken)
 	api.POST("/token/", middleware.UserAuth(), AddToken)
-	api.PUT("/channel/", middleware.AdminAuth(), UpdateChannel)
-	api.GET("/option/", middleware.RootAuth(), GetOptions)
-	api.PUT("/option/", middleware.RootAuth(), UpdateOption)
 	api.GET("/audit/self", middleware.UserAuth(), GetSecurityLogs)
-	api.GET("/audit/", middleware.AdminAuth(), GetAuditLogs)
+	adminAPI := api.Group("/admin")
+	adminAPI.PUT("/channel/", middleware.AdminAuth(), UpdateChannel)
+	adminAPI.GET("/option/", middleware.RootAuth(), GetOptions)
+	adminAPI.PUT("/option/", middleware.RootAuth(), UpdateOption)
+	adminAPI.GET("/audit/", middleware.AdminAuth(), GetAuditLogs)
 
 	type envelope struct {
 		Success bool            `json:"success"`
@@ -139,14 +149,14 @@ func TestAuditLogEndpoints(t *testing.T) {
 		t.Fatal("expected owner session")
 	}
 	ownerSession := loginOutput.Result().Cookies()[0]
-	call(http.MethodGet, "/api/oauth/oidc?code=fixture-oauth-code", "", "", nil)
-	call(http.MethodGet, "/api/user/self?unused=fixture-query-secret", "", owner.AccessToken, nil)
-	denied, _ := call(http.MethodDelete, "/api/user/system_tokens/fixture-token-identifier", "", owner.AccessToken, nil)
+	call(http.MethodPost, "/api/oauth/google", `{"code":"fixture-oauth-code"}`, "", nil)
+	if _, used := call(http.MethodGet, "/api/user/self?unused=fixture-query-secret", "", ownerToken.Token, nil); !used.Success {
+		t.Fatal("expected fixture system token to authenticate")
+	}
+	denied, _ := call(http.MethodDelete, "/api/user/system_tokens/fixture-token-identifier", "", ownerToken.Token, nil)
 	if denied.Code != http.StatusUnauthorized {
 		t.Fatal("expected session-only token management to reject system-token authentication")
 	}
-	legacyDigest := sha256.Sum256([]byte(owner.AccessToken))
-	legacyTokenID := "legacy-" + hex.EncodeToString(legacyDigest[:])
 	_, systemCreated := call(http.MethodPost, "/api/user/system_tokens", "{}", "", ownerSession)
 	var systemToken model.SystemToken
 	if !systemCreated.Success || json.Unmarshal(systemCreated.Data, &systemToken) != nil || systemToken.Id == "" || systemToken.Token == "" {
@@ -155,11 +165,8 @@ func TestAuditLogEndpoints(t *testing.T) {
 	if _, used := call(http.MethodGet, "/api/user/self", "", systemToken.Token, nil); !used.Success {
 		t.Fatal("expected new system token to authenticate")
 	}
-	otherToken, err := model.CreateSystemToken(admin.Id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, id := range []string{systemToken.Token, otherToken.Id, systemToken.Id, legacyTokenID} {
+	otherToken := issueSystemToken(admin.Id)
+	for _, id := range []string{systemToken.Token, otherToken.Id, systemToken.Id, systemToken.Id} {
 		if _, revoked := call(http.MethodDelete, "/api/user/system_tokens/"+id, "", "", ownerSession); !revoked.Success {
 			t.Fatal("expected idempotent revocation response")
 		}
@@ -188,13 +195,13 @@ func TestAuditLogEndpoints(t *testing.T) {
 	if len(logs) != 1 || logs[0].TargetID != strconv.Itoa(owner.Id) || logs[0].Actor != "" || logs[0].RequestID == "" {
 		t.Fatal("failed password login should belong to the intended owner without naming an actor")
 	}
-	if logs := readLogs("/api/audit/self?action=oidc_login", "", ownerSession); len(logs) != 1 || logs[0].Result != model.AuditResultFailed {
+	if logs := readLogs("/api/audit/self?action=google_login", "", ownerSession); len(logs) != 1 || logs[0].Result != model.AuditResultFailed {
 		t.Fatal("expected the identified OAuth failure in the owner's security log")
 	}
 	if logs := readLogs("/api/audit/self?action=account_status_change", "", ownerSession); len(logs) != 1 || logs[0].ActorID != 0 || logs[0].Actor != "" || logs[0].After != nil {
 		t.Fatal("personal security list exposed another actor or their snapshot")
 	}
-	if logs := readLogs("/api/audit/self?action=password_login&user_id="+strconv.Itoa(owner.Id), admin.AccessToken, nil); len(logs) != 0 {
+	if logs := readLogs("/api/audit/self?action=password_login&user_id="+strconv.Itoa(owner.Id), adminToken.Token, nil); len(logs) != 0 {
 		t.Fatal("a query parameter exposed another owner's security logs")
 	}
 	if logs := readLogs("/api/audit/self?action=api_key_create", "", ownerSession); len(logs) != 1 || logs[0].TargetID != strconv.Itoa(token.Id) ||
@@ -207,8 +214,8 @@ func TestAuditLogEndpoints(t *testing.T) {
 	logs = readLogs("/api/audit/self?action=system_token_use", "", ownerSession)
 	wantUses := []struct{ target, result, route string }{
 		{systemToken.Id, model.AuditResultSuccess, "/api/user/self"},
-		{legacyTokenID, model.AuditResultFailed, "/api/user/system_tokens/:id"},
-		{legacyTokenID, model.AuditResultSuccess, "/api/user/self"},
+		{ownerToken.Id, model.AuditResultFailed, "/api/user/system_tokens/:id"},
+		{ownerToken.Id, model.AuditResultSuccess, "/api/user/self"},
 	}
 	if len(logs) != len(wantUses) {
 		t.Fatalf("got %d system-token use records, want %d", len(logs), len(wantUses))
@@ -219,7 +226,7 @@ func TestAuditLogEndpoints(t *testing.T) {
 		}
 	}
 	logs = readLogs("/api/audit/self?action=system_token_revoke", "", ownerSession)
-	wantRevocations := []string{legacyTokenID, systemToken.Id, "", "", ""}
+	wantRevocations := []string{"", systemToken.Id, "", "", ""}
 	if len(logs) != len(wantRevocations) {
 		t.Fatalf("got %d system-token revoke records, want %d", len(logs), len(wantRevocations))
 	}
@@ -228,20 +235,23 @@ func TestAuditLogEndpoints(t *testing.T) {
 			t.Fatalf("system-token revoke record %d had the wrong fingerprint", i)
 		}
 	}
+	priority := int64(1)
 	channel := model.Channel{Type: 1, Name: "audit fixture", Key: "fixture-channel-key", Models: "fixture-model",
-		Config: `{"allow_fast":false,"sk":"fixture-old-provider-key"}`}
+		Priority: &priority, Config: `{"sk":"fixture-old-provider-key"}`}
 	if err := db.Create(&channel).Error; err != nil {
 		t.Fatal(err)
 	}
-	channelConfig := `{"allow_fast":true,"sk":"fixture-new-provider-key"}`
-	channelBody := `{"id":` + strconv.Itoa(channel.Id) + `,"config":` + strconv.Quote(channelConfig) + `}`
-	if _, updated := call(http.MethodPut, "/api/channel/", channelBody, admin.AccessToken, nil); !updated.Success {
+	channelConfig := `{"sk":"fixture-new-provider-key"}`
+	channelBody := fmt.Sprintf(`{"id":%d,"priority":2,"config":%q}`, channel.Id, channelConfig)
+	const channelPath = "/api/admin/channel/"
+	if _, updated := call(http.MethodPut, channelPath, channelBody, adminToken.Token, nil); !updated.Success {
 		t.Fatal("expected channel update to succeed")
 	}
-	channelLogs := readLogs("/api/audit/?action=channel_update", admin.AccessToken, nil)
-	if len(channelLogs) != 1 || channelLogs[0].Before == nil || channelLogs[0].Before.AllowFast == nil || *channelLogs[0].Before.AllowFast ||
-		channelLogs[0].After == nil || channelLogs[0].After.AllowFast == nil || !*channelLogs[0].After.AllowFast {
-		t.Fatal("expected Fast change in typed channel snapshots")
+	channelLogs := readLogs("/api/admin/audit/?action=channel_update", adminToken.Token, nil)
+	if len(channelLogs) != 1 || channelLogs[0].Route != channelPath ||
+		channelLogs[0].Before == nil || channelLogs[0].Before.Priority == nil || *channelLogs[0].Before.Priority != 1 ||
+		channelLogs[0].After == nil || channelLogs[0].After.Priority == nil || *channelLogs[0].After.Priority != 2 {
+		t.Fatalf("expected a priority change audit for %s, got %+v", channelPath, channelLogs)
 	}
 	settings := map[string]struct {
 		text  string
@@ -252,20 +262,20 @@ func TestAuditLogEndpoints(t *testing.T) {
 		"InviteeBonus":        {"0.05", 5_000_000},
 		"LowBalanceThreshold": {"0.0025", 250_000},
 	}
-	const optionPath = "/api/option/"
+	const optionPath = "/api/admin/option/"
 	for key, want := range settings {
 		body := fmt.Sprintf(`{"key":%q,"value":%q}`, key, want.text)
-		if _, updated := call(http.MethodPut, optionPath, body, root.AccessToken, nil); !updated.Success {
+		if _, updated := call(http.MethodPut, optionPath, body, rootToken.Token, nil); !updated.Success {
 			t.Fatalf("expected updating %s to succeed", key)
 		}
 	}
-	if output, changed := call(http.MethodPut, optionPath, `{"key":"SignupBonus","value":1}`, root.AccessToken, nil); output.Code != http.StatusBadRequest || changed.Success {
+	if output, changed := call(http.MethodPut, optionPath, `{"key":"SignupBonus","value":1}`, rootToken.Token, nil); output.Code != http.StatusBadRequest || changed.Success {
 		t.Fatal("a numeric request changed a money setting")
 	}
-	if _, changed := call(http.MethodPut, optionPath, `{"key":"SignupBonus","value":"0.000000001"}`, root.AccessToken, nil); changed.Success {
+	if _, changed := call(http.MethodPut, optionPath, `{"key":"SignupBonus","value":"0.000000001"}`, rootToken.Token, nil); changed.Success {
 		t.Fatal("a subatom configuration value was accepted")
 	}
-	_, options := call(http.MethodGet, optionPath, "", root.AccessToken, nil)
+	_, options := call(http.MethodGet, optionPath, "", rootToken.Token, nil)
 	var rows []model.Option
 	if !options.Success || json.Unmarshal(options.Data, &rows) != nil {
 		t.Fatal("expected valid settings list")
@@ -279,28 +289,31 @@ func TestAuditLogEndpoints(t *testing.T) {
 			t.Errorf("option %s = %q, want %q", key, got, want.text)
 		}
 	}
-	settingLogs := readLogs("/api/audit/?action=system_setting_update&result=success", root.AccessToken, nil)
+	settingLogs := readLogs("/api/admin/audit/?action=system_setting_update&result=success", rootToken.Token, nil)
 	if len(settingLogs) != len(settings) {
 		t.Fatalf("got %d successful setting events, want %d", len(settingLogs), len(settings))
 	}
 	for _, entry := range settingLogs {
+		if entry.Route != optionPath {
+			t.Errorf("setting audit route = %q, want %q", entry.Route, optionPath)
+		}
 		want, ok := settings[entry.TargetID]
 		if !ok || entry.After == nil || entry.After.Amount == nil || *entry.After.Amount != want.atoms {
 			t.Errorf("unexpected money setting snapshot for %q: %+v", entry.TargetID, entry.After)
 		}
 	}
 
-	filter := "/api/audit/?category=operation&action=user_update&start_timestamp=12&end_timestamp=13"
-	if logs := readLogs(filter, admin.AccessToken, nil); len(logs) != 1 || logs[0].Actor != admin.Username {
+	filter := "/api/admin/audit/?category=operation&action=user_update&start_timestamp=12&end_timestamp=13"
+	if logs := readLogs(filter, adminToken.Token, nil); len(logs) != 1 || logs[0].Actor != admin.Username {
 		t.Fatal("ordinary admin list included a root record")
 	}
-	if logs := readLogs(filter, root.AccessToken, nil); len(logs) != 2 || logs[0].CreatedTime != 13 || logs[1].CreatedTime != 12 {
+	if logs := readLogs(filter, rootToken.Token, nil); len(logs) != 2 || logs[0].CreatedTime != 13 || logs[1].CreatedTime != 12 {
 		t.Fatal("expected inclusive date filters and newest-first root list")
 	}
-	if logs := readLogs(filter+"&actor="+admin.Username, root.AccessToken, nil); len(logs) != 1 || logs[0].Actor != admin.Username {
+	if logs := readLogs(filter+"&actor="+admin.Username, rootToken.Token, nil); len(logs) != 1 || logs[0].Actor != admin.Username {
 		t.Fatal("expected exact admin actor filter")
 	}
-	if logs := readLogs(filter+"&p=1", root.AccessToken, nil); len(logs) != 0 {
+	if logs := readLogs(filter+"&p=1", rootToken.Token, nil); len(logs) != 0 {
 		t.Fatal("expected an empty second page")
 	}
 	var stored []model.AuditLog
@@ -311,7 +324,8 @@ func TestAuditLogEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, private := range []string{password, "incorrect-password", hash, owner.AccessToken, token.Key, systemToken.Token, otherToken.Id,
+	for _, private := range []string{password, "incorrect-password", hash, ownerToken.Token, adminToken.Token, rootToken.Token,
+		token.Key, systemToken.Token, otherToken.Token, otherToken.Id,
 		"fixture-token-name", "fixture-token-identifier", "fixture-query-secret", "fixture-oauth-code", "fixture reason",
 		"fixture-channel-key", "fixture-old-provider-key", "fixture-new-provider-key"} {
 		if strings.Contains(string(encoded), private) {

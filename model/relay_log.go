@@ -10,6 +10,8 @@ import (
 	"jiewai-api/common/money"
 )
 
+const WebChatLogSource = "web_chat"
+
 type relayLogKey uint8
 
 const (

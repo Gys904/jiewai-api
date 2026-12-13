@@ -65,7 +65,7 @@ export async function listAudit(
   signal: AbortSignal,
   pageSize?: number,
 ) {
-  const rows = await request<AuditEntry[]>(scope === 'admin' ? '/api/audit/' : '/api/audit/self', {
+  const rows = await request<AuditEntry[]>(scope === 'admin' ? '/api/admin/audit/' : '/api/audit/self', {
     query: { p: page, ...query, ...(scope === 'admin' && { category, actor }), page_size: pageSize },
     signal,
   })

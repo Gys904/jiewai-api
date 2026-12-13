@@ -17,13 +17,13 @@ export function PublicLayout() {
   const { status } = useStatus()
   const [menuOpen, setMenuOpen] = useState(false)
   const logo = getWebUrl(status?.logo)
-  const chat = getWebUrl(status?.chat_link)
   const closeMenu = () => setMenuOpen(false)
 
   const links = [
     { to: '/', label: '首页' },
+    { to: '/models', label: '模型广场' },
     { to: '/about', label: '关于' },
-    ...(chat ? [{ to: '/chat', label: '聊天' }] : []),
+    { to: '/chat', label: '聊天' },
   ].map(({ to, label }) => (
     <li key={to}>
       <NavLink
@@ -51,7 +51,7 @@ export function PublicLayout() {
   return (
     <div className='flex min-h-screen flex-col bg-background text-foreground'>
       <header className='sticky top-0 z-30 border-b border-separator bg-background/85 backdrop-blur-lg'>
-        <div className='flex h-16 w-full items-center justify-between gap-3 px-5 sm:px-6 md:grid md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] lg:px-10 2xl:px-16'>
+        <div className='flex h-16 w-full items-center justify-between gap-3 px-5 sm:px-6 md:grid md:grid-cols-[minmax(0,1fr)_auto_minmax(max-content,1fr)] lg:px-10 2xl:px-16'>
           <Link to='/' className='flex min-w-0 items-center gap-2.5 rounded-lg font-semibold tracking-tight focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-focus md:justify-self-start'>
             {logo ? (
               <img src={logo.href} alt='' className='size-8 shrink-0 rounded-lg object-contain' />

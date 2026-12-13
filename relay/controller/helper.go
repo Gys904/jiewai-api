@@ -60,7 +60,16 @@ func reserveCharge(ctx context.Context, meta *meta.Meta, amount money.Amount) (*
 	if err := ctx.Err(); err != nil {
 		return nil, openai.ErrorWrapper(err, "request_canceled", http.StatusRequestTimeout)
 	}
-	reservation, err := billing.Reserve(ctx, meta.UserId, meta.TokenId, amount)
+	var reservation *billing.Reservation
+	var err error
+	if meta.WebChat {
+		if meta.Mode != relaymode.ChatCompletions || meta.TokenId != 0 || meta.TokenName != "" {
+			return nil, openai.ErrorWrapper(errors.New("invalid web chat billing context"), "web_chat_account_unavailable", http.StatusForbidden)
+		}
+		reservation, err = billing.ReserveWallet(ctx, meta.UserId, meta.Group, amount)
+	} else {
+		reservation, err = billing.Reserve(ctx, meta.UserId, meta.TokenId, amount)
+	}
 	switch {
 	case err == nil:
 		return reservation, nil
@@ -70,6 +79,10 @@ func reserveCharge(ctx context.Context, meta *meta.Meta, amount money.Amount) (*
 		return nil, openai.ErrorWrapper(model.ErrInsufficientBalance, "insufficient_user_quota", http.StatusForbidden)
 	case errors.Is(err, model.ErrInsufficientTokenAmount):
 		return nil, openai.ErrorWrapper(model.ErrInsufficientTokenAmount, "pre_consume_token_quota_failed", http.StatusForbidden)
+	case meta.WebChat && errors.Is(err, model.ErrWalletGroupMismatch):
+		return nil, openai.ErrorWrapper(err, "web_chat_group_changed", http.StatusForbidden)
+	case meta.WebChat && errors.Is(err, model.ErrUserUnavailable):
+		return nil, openai.ErrorWrapper(err, "web_chat_account_unavailable", http.StatusForbidden)
 	default:
 		logger.Error(ctx, "error reserving relay charge: "+err.Error())
 		return nil, openai.ErrorWrapper(errors.New("could not reserve billing amount"), "reserve_charge_failed", http.StatusInternalServerError)
@@ -146,7 +159,7 @@ func settleTextCharge(ctx context.Context, usage *relaymodel.Usage, meta *meta.M
 		currency := rates.logPrices.Currency
 		content += fmt.Sprintf("\n预扣金额 %s %s，退补金额 %s %s", snapshot.ReservedAmount, currency, deltaText, currency)
 	}
-	settleCharge(ctx, reservation, &model.Log{
+	log := &model.Log{
 		UserId:            meta.UserId,
 		ChannelId:         meta.ChannelId,
 		PromptTokens:      promptTokens,
@@ -159,7 +172,15 @@ func settleTextCharge(ctx context.Context, usage *relaymodel.Usage, meta *meta.M
 		ElapsedTime:       helper.CalcElapsedTime(meta.StartTime),
 		SystemPromptReset: systemPromptReset,
 		Billing:           snapshot,
-	})
+	}
+	if meta.WebChat {
+		log.Source = model.WebChatLogSource
+		log.Protocol = "openai_chat"
+		log.Endpoint = relaymode.WebChatCompletionsPath
+		log.Group = meta.Group
+		log.RequestedModel = meta.OriginModelName
+	}
+	settleCharge(ctx, reservation, log)
 }
 
 func settleCharge(ctx context.Context, reservation *billing.Reservation, log *model.Log) {

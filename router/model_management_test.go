@@ -75,11 +75,11 @@ func TestManagedModelPublishLifecycle(t *testing.T) {
 
 	config.MemoryCacheEnabled = true
 	model.InitChannelCache()
-	bindingPath := fmt.Sprintf("/api/model/channels/%d/models", channel.Id)
+	bindingPath := fmt.Sprintf("/api/admin/model/channels/%d/models", channel.Id)
 	lookup := func(wantEnabled, wantPriced bool) model.ManagedModel {
 		t.Helper()
 		var catalog model.ModelManagement
-		data := call(http.MethodGet, "/api/model/", "", false, http.StatusOK, true)
+		data := call(http.MethodGet, "/api/admin/model/", "", false, http.StatusOK, true)
 		if err := json.Unmarshal(data, &catalog); err != nil {
 			t.Fatal(err)
 		}
@@ -119,21 +119,21 @@ func TestManagedModelPublishLifecycle(t *testing.T) {
 
 	price := fmt.Sprintf(`{"channel_id":%d,"channel_type":%d,"model_name":%q,"input_price":0,"output_price":0,"expected_version":""}`,
 		channel.Id, channel.Type, upstream)
-	call(http.MethodPut, "/api/option/model_prices", price, false, http.StatusOK, false)
-	call(http.MethodPut, "/api/option/model_prices", price, true, http.StatusOK, true)
+	call(http.MethodPut, "/api/admin/option/model_prices", price, false, http.StatusOK, false)
+	call(http.MethodPut, "/api/admin/option/model_prices", price, true, http.StatusOK, true)
 	publish(lookup(false, true), true, http.StatusOK, true)
 	assertRoute(true)
 	publish(draft, true, http.StatusConflict, false)
 
-	call(http.MethodPut, "/api/channel/", fmt.Sprintf(`{"id":%d,"key":"fixture-rotated-key"}`, channel.Id), false, http.StatusOK, true)
+	call(http.MethodPut, "/api/admin/channel/", fmt.Sprintf(`{"id":%d,"key":"fixture-rotated-key"}`, channel.Id), false, http.StatusOK, true)
 	published := lookup(true, true)
 	assertRoute(true)
-	data := call(http.MethodPost, "/api/model/groups", fmt.Sprintf(`{"name":"Fixture group","model_names":[%q]}`, name), false, http.StatusOK, true)
+	data := call(http.MethodPost, "/api/admin/model/groups", fmt.Sprintf(`{"name":"Fixture group","model_names":[%q]}`, name), false, http.StatusOK, true)
 	var group model.ModelGroup
 	if err := json.Unmarshal(data, &group); err != nil || group.Id <= 0 || len(group.ModelNames) != 1 || group.ModelNames[0] != name {
 		t.Fatalf("unexpected model group: %s", data)
 	}
-	call(http.MethodDelete, fmt.Sprintf("/api/model/groups/%d", group.Id), fmt.Sprintf(`{"expected_version":%d}`, group.Version), false, http.StatusOK, true)
+	call(http.MethodDelete, fmt.Sprintf("/api/admin/model/groups/%d", group.Id), fmt.Sprintf(`{"expected_version":%d}`, group.Version), false, http.StatusOK, true)
 	assertRoute(true)
 
 	publish(published, false, http.StatusOK, true)
@@ -175,7 +175,7 @@ func TestManagedModelPublishLifecycle(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(reply))}, nil
 	})}
 	before := f.ledger(t, channel.Id)
-	probePath := fmt.Sprintf("/api/model/channels/%d/test", channel.Id)
+	probePath := fmt.Sprintf("/api/admin/model/channels/%d/test", channel.Id)
 	call(http.MethodPost, probePath, `{"name":"unknown-model"}`, false, http.StatusNotFound, false)
 	data = call(http.MethodPost, probePath, fmt.Sprintf(`{"name":%q}`, name), false, http.StatusOK, true)
 	var probe struct {
@@ -232,10 +232,10 @@ func TestManagedGeminiChatReasoning(t *testing.T) {
 		break
 	}
 
-	legacyURL, priority := "https://legacy.native.relay.test", int64(30)
-	legacy := model.Channel{Type: channeltype.Gemini, Group: f.user.Group, Models: target.alias, ModelMapping: &mapping,
-		Name: "legacy Gemini", Key: "fixture-legacy-key", BaseURL: &legacyURL, Priority: &priority, Config: `{"api_version":"v1beta"}`}
-	if err := legacy.Insert(); err != nil {
+	plainURL, priority := "https://plain.native.relay.test", int64(30)
+	plain := model.Channel{Type: channeltype.Gemini, Group: f.user.Group, Models: target.alias, ModelMapping: &mapping,
+		Name: "Gemini without translation", Key: "fixture-plain-key", BaseURL: &plainURL, Priority: &priority, Config: `{"api_version":"v1beta"}`}
+	if err := plain.Insert(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -251,8 +251,8 @@ func TestManagedGeminiChatReasoning(t *testing.T) {
 			channelID                int
 		}{
 			{"high", `,"reasoning_effort":"high"`, "gemini.native.relay.test", "HIGH", target.channel.Id},
-			{"omitted", "", "legacy.native.relay.test", "", legacy.Id},
-			{"null", `,"reasoning_effort":null`, "legacy.native.relay.test", "", legacy.Id},
+			{"omitted", "", "plain.native.relay.test", "", plain.Id},
+			{"null", `,"reasoning_effort":null`, "plain.native.relay.test", "", plain.Id},
 		} {
 			t.Run(fmt.Sprintf("cached=%t/%s", cached, tc.name), func(t *testing.T) {
 				before := f.ledger(t, tc.channelID)
@@ -301,7 +301,7 @@ func TestManagedGeminiChatReasoning(t *testing.T) {
 	}
 
 	// Route native traffic to the opted-in channel: its native request still keeps its own level.
-	if err := f.db.Model(&legacy).Update("priority", 15).Error; err != nil {
+	if err := f.db.Model(&plain).Update("priority", 15).Error; err != nil {
 		t.Fatal(err)
 	}
 	model.InitChannelCache()
@@ -323,8 +323,8 @@ func TestManagedGeminiChatReasoning(t *testing.T) {
 	}
 	f.waitForSettlement(t, target.channel.Id, before, charge, w)
 
-	// After the translating channel fails, the higher-priority legacy converter
-	// must still be excluded. The OpenAI route can forward the literal effort.
+	// After the translating channel fails, the higher-priority Gemini channel
+	// without translation must still be excluded. OpenAI can forward the literal effort.
 	var fallback model.Channel
 	if err := f.db.Where("name = ?", "incompatible").Take(&fallback).Error; err != nil {
 		t.Fatal(err)
@@ -359,11 +359,6 @@ func TestManagedGeminiChatReasoning(t *testing.T) {
 func TestManagedModelSettingsIsolateAliases(t *testing.T) {
 	f := newNativeRelayFixture(t)
 	ctx := context.Background()
-	const legacyPrompt = "Previous channel prompt"
-	if err := f.db.Model(&f.claude.channel).Update("system_prompt", legacyPrompt).Error; err != nil {
-		t.Fatal(err)
-	}
-
 	channelID := f.claude.channel.Id
 	getModel := func(name string) model.ManagedModel {
 		t.Helper()
@@ -384,22 +379,22 @@ func TestManagedModelSettingsIsolateAliases(t *testing.T) {
 		return model.ManagedModel{}
 	}
 
-	legacy := getModel(nativeClaudeAlias)
-	if !legacy.AllowFast || legacy.SystemPrompt != legacyPrompt {
-		t.Fatalf("legacy settings were not retained: %+v", legacy)
+	current := getModel(nativeClaudeAlias)
+	if !current.AllowFast || current.SystemPrompt != "" {
+		t.Fatalf("unexpected starting settings: %+v", current)
 	}
 	const draftName = "new-unpublished-alias"
 	if err := model.ImportManagedModels(ctx, channelID, []model.ManagedModelInput{{Name: draftName, Upstream: nativeClaudeModel}}); err != nil {
 		t.Fatal(err)
 	}
 	if draft := getModel(draftName); draft.AllowFast || draft.SystemPrompt != "" {
-		t.Fatalf("new model inherited channel settings: %+v", draft)
+		t.Fatalf("new model inherited another model's settings: %+v", draft)
 	}
 
 	allowFast, prompt := false, "Only the public alias uses this prompt"
 	update := model.ManagedModelUpdate{
-		ManagedModelInput: model.ManagedModelInput{Name: legacy.Name, Upstream: legacy.Upstream},
-		OriginalName:      legacy.Name, Enabled: true, ExpectedVersion: legacy.Version,
+		ManagedModelInput: model.ManagedModelInput{Name: current.Name, Upstream: current.Upstream},
+		OriginalName:      current.Name, Enabled: true, ExpectedVersion: current.Version,
 		AllowFast: &allowFast, SystemPrompt: &prompt,
 	}
 	if err := model.UpdateManagedModel(ctx, channelID, update); err != nil {
@@ -439,7 +434,7 @@ func TestManagedModelSettingsIsolateAliases(t *testing.T) {
 
 	// 100 input and 10 output tokens at the group ratio of 2.
 	call(nativeClaudeAlias, prompt, "", 56_000)
-	call(nativeClaudeModel, legacyPrompt, "fast", 60_000)
+	call(nativeClaudeModel, clientPrompt, "fast", 60_000)
 	clear := ""
 	update.ExpectedVersion = getModel(nativeClaudeAlias).Version
 	update.SystemPrompt = &clear
@@ -447,4 +442,117 @@ func TestManagedModelSettingsIsolateAliases(t *testing.T) {
 		t.Fatal(err)
 	}
 	call(nativeClaudeAlias, clientPrompt, "", 56_000)
+}
+
+func TestPublicModelCatalog(t *testing.T) {
+	f := newLogAccessFixture(t)
+	if err := f.db.AutoMigrate(&model.ModelGroup{}, &model.Channel{}); err != nil {
+		t.Fatal(err)
+	}
+	const path = "/api/model-catalog"
+	const mainAlias = "文本/Chat"
+	const upstream = "private-target-fixture"
+
+	_, empty := f.call(t, logAccessAuth{}, http.MethodGet, path, "", http.StatusOK, true)
+	if !strings.Contains(string(empty), `"groups":[]`) {
+		t.Fatalf("empty catalog must return a list: %s", empty)
+	}
+
+	groups := []model.ModelGroup{
+		{Name: "First", NameKey: []byte("first"), Version: 1, ModelNames: []string{"Translate", "Draft-only", mainAlias, "Disabled-only", "Proxy-only", "Stale-capabilities", "case-mismatch"}},
+		{Name: "Second", NameKey: []byte("second"), Version: 1, ModelNames: []string{mainAlias}},
+		{Name: "Empty", NameKey: []byte("empty"), Version: 1, ModelNames: []string{}},
+	}
+	if err := f.db.Create(&groups).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	mapping := fmt.Sprintf(`{%q:%q}`, mainAlias, upstream)
+	baseURL := "https://private-catalog.example.test"
+	makeVariant := func(input, prompt string) model.Channel {
+		return model.Channel{
+			Type: channeltype.OpenAI, Status: model.ChannelStatusEnabled, Models: mainAlias,
+			Name: "private-channel-fixture", Group: "private-group-fixture", Key: "private-key-fixture", BaseURL: &baseURL, ModelMapping: &mapping,
+			ModelSettingsJSON: fmt.Sprintf(`{%q:{"system_prompt":%q,"allow_fast":true,"capabilities":{"channel_type":%d,"upstream":%q,"input_modalities":[%q],"output_modalities":["text"],"reasoning_efforts":[]}}}`,
+				mainAlias, prompt, channeltype.OpenAI, upstream, input),
+		}
+	}
+	channels := []model.Channel{
+		makeVariant("text", "private-prompt-fixture"),
+		makeVariant("text", "private-other-prompt-fixture"), // Private prompt differences do not create public variants.
+		makeVariant("image", "private-prompt-fixture"),
+		{Type: channeltype.DeepL, Status: model.ChannelStatusEnabled, Models: "Translate"},
+		{Type: channeltype.OpenAI, Status: model.ChannelStatusEnabled, Models: "Ungrouped,Case-Mismatch,Stale-capabilities",
+			DraftModels:       `{"Draft-only":"draft-target"}`,
+			ModelSettingsJSON: fmt.Sprintf(`{"Stale-capabilities":{"capabilities":{"channel_type":%d,"upstream":"old-target","input_modalities":["audio"]}}}`, channeltype.OpenAI)},
+		{Type: channeltype.OpenAI, Status: model.ChannelStatusManuallyDisabled, Models: "Disabled-only"},
+		{Type: channeltype.Proxy, Status: model.ChannelStatusEnabled, Models: "Proxy-only"},
+	}
+	if err := f.db.Create(&channels).Error; err != nil {
+		t.Fatal(err)
+	}
+	option := model.Option{Key: "ModelPrices", Value: fmt.Sprintf(`{%q:{"input_price":0,"output_price":2,"cache":{"read_price":0},"fast":{"output_price":4},"context_tiers":[{"min_input_tokens":4096,"output_price":3,"fast":{"output_price":5}}]},%q:{"translation_price":1.5}}`,
+		fmt.Sprintf("%d:%s", channeltype.OpenAI, upstream), fmt.Sprintf("%d:Translate", channeltype.DeepL))}
+	if err := f.db.Create(&option).Error; err != nil {
+		t.Fatal(err)
+	}
+	config.OptionMapRWMutex.Lock()
+	config.OptionMap[config.DisplayCurrencyOption] = "CUSTOM:积分"
+	config.OptionMapRWMutex.Unlock()
+
+	guest, data := f.call(t, logAccessAuth{}, http.MethodGet, path, "", http.StatusOK, true)
+	_, signedIn := f.call(t, f.login(t, f.user(t, "catalogviewer", model.RoleCommonUser)), http.MethodGet, path, "", http.StatusOK, true)
+	_, tokenRequest := f.call(t, logAccessAuth{token: "ignored-catalog-credential"}, http.MethodGet, path, "", http.StatusOK, true)
+	if guest.Header().Get("Cache-Control") != "no-store" || string(data) != string(signedIn) || string(data) != string(tokenRequest) {
+		t.Fatal("public catalog must be uncached and independent of authentication")
+	}
+	for _, hidden := range []string{
+		"private-channel-fixture", "private-group-fixture", "private-key-fixture", "private-catalog.example.test", "private-prompt-fixture", "private-other-prompt-fixture", upstream,
+		"Ungrouped", "Case-Mismatch", "case-mismatch", "Draft-only", "Disabled-only", "Proxy-only",
+		`"channel_id"`, `"model_names"`, `"name_key"`, `"system_prompt"`, `"group"`, `"version"`,
+	} {
+		if strings.Contains(string(data), hidden) {
+			t.Errorf("public response exposed %q", hidden)
+		}
+	}
+
+	catalog := decodeLogAccessData[struct {
+		Currency string                    `json:"currency"`
+		Groups   []model.ModelCatalogGroup `json:"groups"`
+	}](t, data)
+	if catalog.Currency != "积分" || len(catalog.Groups) != 3 ||
+		catalog.Groups[0].Name != "First" || catalog.Groups[1].Name != "Second" ||
+		catalog.Groups[2].Name != "Empty" || catalog.Groups[2].Models == nil || len(catalog.Groups[2].Models) != 0 {
+		t.Fatalf("unexpected group list: %s", data)
+	}
+	members, repeated := catalog.Groups[0].Models, catalog.Groups[1].Models
+	if len(members) != 3 || members[0].Name != "Translate" || members[1].Name != mainAlias || members[2].Name != "Stale-capabilities" ||
+		len(repeated) != 1 || repeated[0].Name != mainAlias || len(repeated[0].Variants) != 2 {
+		t.Fatalf("group membership or order changed: %s", data)
+	}
+	if rates := members[0].Variants[0].Prices; rates == nil || rates.TranslationPrice == nil || *rates.TranslationPrice != 1.5 {
+		t.Fatal("missing per-million-character translation rate")
+	}
+	variants := members[1].Variants
+	if len(variants) != 2 || strings.Join(variants[0].InputModalities, ",") != "text" || strings.Join(variants[1].InputModalities, ",") != "image" ||
+		strings.Join(variants[0].OutputModalities, ",") != "text" || variants[0].ReasoningEfforts == nil || len(variants[0].ReasoningEfforts) != 0 {
+		t.Fatalf("duplicate or distinct variants were not projected correctly: %s", data)
+	}
+	if rates := variants[0].Prices; rates == nil || rates.InputPrice == nil || *rates.InputPrice != 0 || rates.OutputPrice == nil || *rates.OutputPrice != 2 ||
+		rates.Cache == nil || rates.Cache.ReadPrice == nil || *rates.Cache.ReadPrice != 0 || rates.Cache.WritePrice != nil || rates.Fast == nil || rates.Fast.OutputPrice == nil || *rates.Fast.OutputPrice != 4 ||
+		len(rates.ContextTiers) != 1 || rates.ContextTiers[0].MinInputTokens != 4096 || rates.ContextTiers[0].OutputPrice == nil || *rates.ContextTiers[0].OutputPrice != 3 ||
+		rates.ContextTiers[0].Fast == nil || rates.ContextTiers[0].Fast.OutputPrice == nil || *rates.ContextTiers[0].Fast.OutputPrice != 5 {
+		t.Fatalf("reference rates or explicit zero were lost: %s", data)
+	}
+	if stale := members[2].Variants[0]; stale.InputModalities != nil || stale.OutputModalities != nil || stale.ReasoningEfforts != nil || stale.Prices != nil {
+		t.Fatal("stale capabilities or missing prices must not become declared values")
+	}
+
+	if err := f.db.Model(&option).Update("value", "invalid-fixture-pricing").Error; err != nil {
+		t.Fatal(err)
+	}
+	out, _ := f.call(t, logAccessAuth{}, http.MethodGet, path, "", http.StatusServiceUnavailable, false)
+	if strings.Contains(out.Body.String(), "invalid-fixture-pricing") {
+		t.Fatal("catalog failure exposed stored details")
+	}
 }

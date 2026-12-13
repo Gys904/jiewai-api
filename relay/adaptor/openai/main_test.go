@@ -321,7 +321,7 @@ func TestOpenAIBaseURL(t *testing.T) {
 		{"http://v1", "http://v1/v1/responses", channeltype.OpenAI},
 		{"https://example.com/gateway/v1/", "https://example.com/gateway/v1/responses", channeltype.OpenAI},
 		{"https://example.com/compat/", "https://example.com/compat/responses", channeltype.OpenAICompatible},
-		{"https://example.com/gateway", "https://example.com/gateway/v1/responses", channeltype.Custom},
+		{"https://example.com/gateway", "https://example.com/gateway/v1/responses", channeltype.OpenAI},
 	} {
 		if got := GetFullRequestURL(tc.base, "/v1/responses", tc.channelType); got != tc.want {
 			t.Errorf("base %q, type %d: got %q, want %q", tc.base, tc.channelType, got, tc.want)

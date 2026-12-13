@@ -21,6 +21,7 @@ const (
 	AvailableModels   = "available_models"
 	KeyRequestBody    = "key_request_body"
 	SystemPrompt      = "system_prompt"
+	WebChat           = "web_chat"
 
 	ChatReasoning           = "chat_reasoning"
 	GeminiChatThinkingLevel = "gemini_chat_thinking_level"

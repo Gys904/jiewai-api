@@ -71,9 +71,7 @@ Jiewai API 基于 JustSong 的原始开源项目，沿用其 [MIT 许可证](./L
 21. 支持 Cloudflare Turnstile 用户校验。
 22. 支持用户管理，支持**多种用户登录注册方式**：
     + 邮箱登录注册（支持注册邮箱白名单）以及通过邮箱进行密码重置。
-    + 支持飞书授权登录。[飞书授权文档](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/authen-v1/authorize/get)
-    + 支持 [GitHub 授权登录](https://github.com/settings/applications/new)。
-    + 微信公众号授权（需要额外部署 [WeChat Server](https://github.com/songquanpeng/wechat-server)）。
+    + 支持 GitHub 和 Google 登录及账号绑定。管理员配置站点地址和各自的 OAuth 凭据，回调分别是 `/oauth/github` 和 `/oauth/google`。详见 [配置说明](./docs/API.md#第三方登录)。
 23. 内置 [Jiewai API 前端](./web/README.md)。
 24. 配合 [Message Pusher](https://github.com/songquanpeng/message-pusher) 可将报警信息推送到多种 App 上。
 
@@ -150,9 +148,11 @@ go build -ldflags "-s -w" -o jiewai-api
 
 根目录的 [`VERSION`](./VERSION) 定义应用版本。`./jiewai-api --version`、`/api/status`、站点版本显示和镜像版本使用该值。可以用 `docker run --rm "$JIEWAI_IMAGE" --version` 核对镜像内的版本。
 
-推送和 `VERSION` 完全一致的 Git 标签后，Docker 工作流会将 `linux/amd64` 镜像发布到项目的 GHCR。手动触发工作流仅构建验证。升级镜像时切换到指定版本并复用已有数据卷。源码部署切换版本后重新执行 `docker compose up -d --build`。
+推送与 `VERSION` 完全一致的 `vX.Y.Z` 正式版标签后，Docker 工作流会将 `linux/amd64` 镜像发布到项目的 GHCR。手动触发工作流仅构建验证。升级镜像时切换到指定版本并复用已有数据卷。源码部署切换版本后重新执行 `docker compose up -d --build`。
 
-管理员可在「系统设置 → 日志与维护」检查更新。程序从 [Jiewai API 的 GitHub Releases](https://github.com/Gys904/jiewai-api/releases) 获取发布记录。
+推送标签只触发镜像发布。要提供在线安装包，还须在 [Jiewai API 的 GitHub Releases](https://github.com/Gys904/jiewai-api/releases) 发布对应的正式 Release。安装清单在二进制与校验文件上传验证后才发布。上传中断时重试失败的上传作业，使用同一次构建的原产物；不要为补传清单重新构建或覆盖已上传的包。
+
+管理员可在「系统设置 → 日志与维护」查看最新发布和可在线安装的版本。Linux/amd64 镜像只安装带完整清单、且与启动器兼容的较新正式版。升级会暂停新请求，等现有调用和结算完成再重启；排空或交接超时时恢复原服务。试启动不迁移数据库，启动验证失败时尝试回到最后确认可用的程序。跨兼容号、更新启动器或迁移数据库时，先备份并手动更换镜像；自动回退不会回滚业务数据库。
 
 ### 多机部署
 1. 所有服务器 `SESSION_SECRET` 设置一样的值。
@@ -256,7 +256,7 @@ graph LR
      + `SQL_MAX_IDLE_CONNS`：最大空闲连接数，默认为 `100`。
      + `SQL_MAX_OPEN_CONNS`：最大打开连接数，默认为 `1000`。
        + 如果报错 `Error 1040: Too many connections`，请适当减小该值。
-     + `SQL_CONN_MAX_LIFETIME`：连接的最大生命周期，默认为 `60`，单位分钟。
+     + `SQL_MAX_LIFETIME`：连接的最大生命周期，默认为 `60` 秒。
 4. `LOG_SQL_DSN`：设置之后将为 `logs` 表使用独立的数据库，请使用 MySQL 或 PostgreSQL。
 5. `FRONTEND_BASE_URL`：设置之后将重定向页面请求到指定的地址，仅限从服务器设置。
    + 指向主服务器的配置示例为 `FRONTEND_BASE_URL=https://example.com`。
@@ -266,8 +266,6 @@ graph LR
    + 例子：`SYNC_FREQUENCY=60`
 8. `NODE_TYPE`：设置之后将指定节点类型，可选值为 `master` 和 `slave`，未设置则默认为 `master`。
    + 例子：`NODE_TYPE=slave`
-9. `CHANNEL_UPDATE_FREQUENCY`：设置之后将定期更新渠道余额，单位为分钟，未设置则不进行更新。
-   + 例子：`CHANNEL_UPDATE_FREQUENCY=1440`
 10. `CHANNEL_TEST_FREQUENCY`：设置之后将定期检查渠道，单位为分钟，未设置则不进行检查。 
    +例子：`CHANNEL_TEST_FREQUENCY=1440`
 11. `POLLING_INTERVAL`：批量更新渠道余额以及测试可用性时的请求间隔，单位为秒，默认无间隔。
@@ -322,12 +320,9 @@ graph LR
    + 检查是否启用了 HTTPS，浏览器会拦截 HTTPS 域名下的 HTTP 请求。
 6. 报错：`当前分组负载已饱和，请稍后再试`
    + 上游渠道 429 了。
-7. 金额账本可以直接使用旧数据库吗？
-   + 不可以。金额账本使用新库，不迁移或覆盖旧额度数据。检测到旧账本列时，程序会拒绝启动。若配置独立日志库，该库也必须使用新账本结构。
-   + SQLite 可通过 `SQLITE_PATH` 指定新的文件路径；MySQL 或 PostgreSQL 请创建新数据库。保留原库，不要手动删除旧列。
-8. 可以从旧额度版本一键升级到金额账本吗？
-   + 不可以。首次部署金额账本需要手动更新程序或镜像并使用新库。
-9. 手动修改数据库后报错：`数据库一致性已被破坏，请联系管理员`？
+7. 首次部署要使用什么数据库？
+   + 首次安装 v1.0.0 请使用空数据库；如果配置独立日志库，也请使用空库。SQLite 可以通过 `SQLITE_PATH` 指定新文件，MySQL 或 PostgreSQL 请创建新数据库。
+8. 手动修改数据库后报错：`数据库一致性已被破坏，请联系管理员`？
    + 这是检测到 ability 表里有些记录的渠道 id 是不存在的，这大概率是因为你删了 channel 表里的记录但是没有同步在 ability 表里清理无效的渠道。
    + 对于每一个渠道，其所支持的模型都需要有一个专门的 ability 表的记录，表示该渠道支持该模型。
 

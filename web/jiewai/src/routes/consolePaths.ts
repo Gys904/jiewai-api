@@ -8,11 +8,10 @@ export const ADMIN_CHANNEL_PATH = `${ADMIN_PATH}/channel`
 export const ADMIN_MODEL_PATH = `${ADMIN_PATH}/model`
 export const ADMIN_USER_PATH = `${ADMIN_PATH}/user`
 
-export const LOG_PATH = '/log'
+const LOG_PATH = '/log'
 export const USAGE_LOG_PATH = `${LOG_PATH}/usage`
 export const QUOTA_LOG_PATH = `${LOG_PATH}/quota`
 export const SECURITY_LOG_PATH = `${LOG_PATH}/security`
-export const LEGACY_TEST_LOG_PATH = `${LOG_PATH}/test`
 
 export const ADMIN_LOG_PATH = `${ADMIN_PATH}/log`
 export const ADMIN_USAGE_LOG_PATH = `${ADMIN_LOG_PATH}/usage`

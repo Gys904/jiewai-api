@@ -195,7 +195,7 @@ function ChannelEditor({ id, onClose }: { id?: string; onClose: () => void }) {
   const originalProvider = channel && getProvider(channel.type)
   const protocolId = draft ? provider?.protocol ?? 'other' : undefined
   const protocol = CHANNEL_PROTOCOLS.find(({ id }) => id === protocolId)
-  const providerOptions = protocol ? getProtocolProviders(protocol.id, channel?.type) : []
+  const providerOptions = protocol ? getProtocolProviders(protocol.id) : []
   const requiresProvider = protocol?.defaultType === null
   const showPreset = requiresProvider || providerOptions.length > 1
   const needsProvider = draft?.type === null
@@ -264,7 +264,7 @@ function ChannelEditor({ id, onClose }: { id?: string; onClose: () => void }) {
       refreshChannels()
       if (active.current) onClose()
     } catch (reason) {
-      toast.danger(reason instanceof Error && reason.message ? reason.message : t('无法保存渠道，请重试。'))
+      toast.danger(t(reason instanceof Error && reason.message ? reason.message : '无法保存渠道，请重试。'))
     } finally {
       setPending(false)
       saving.current = false
@@ -316,9 +316,8 @@ function ChannelEditor({ id, onClose }: { id?: string; onClose: () => void }) {
                 <Autocomplete.Filter filter={contains}>
                   <SearchInput autoFocus placeholder={t('搜索服务商')} variant='secondary' />
                   <ListBox className='max-h-60' renderEmptyState={() => <p className='p-2 text-sm text-muted'>{t('没有匹配的服务商')}</p>}>
-                    {providerOptions.map(({ id, label, editOnly }) => {
-                      const name = id === protocol?.defaultType ? t('不使用预设') : t(label, { value: id })
-                      const text = editOnly ? t('{{value}}（旧版）', { value: name }) : name
+                    {providerOptions.map(({ id, label }) => {
+                      const text = id === protocol?.defaultType ? t('不使用预设') : t(label, { value: id })
                       return (
                         <ListBox.Item key={id} id={String(id)} textValue={text}>
                           {text}<ListBox.ItemIndicator />

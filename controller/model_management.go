@@ -56,8 +56,8 @@ func FetchManagedUpstreamModels(c *gin.Context) {
 	}
 	status := http.StatusBadGateway
 	switch {
-	case errors.Is(err, errChannelModelUnsupported), errors.Is(err, errChannelModelType),
-		errors.Is(err, errChannelModelURL), errors.Is(err, errChannelModelVersion),
+	case errors.Is(err, errChannelModelUnsupported), errors.Is(err, model.ErrInvalidChannelType),
+		errors.Is(err, model.ErrInvalidChannelBaseURL), errors.Is(err, errChannelModelVersion),
 		errors.Is(err, errChannelModelKey), errors.Is(err, errChannelModelSaved):
 		status = http.StatusBadRequest
 	}

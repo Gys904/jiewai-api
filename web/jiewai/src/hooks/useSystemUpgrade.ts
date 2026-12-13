@@ -1,19 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { toast } from '@heroui/react'
-import { ApiError } from '../api/client'
-import { requestSystemUpgrade, type SystemUpgradeData, type SystemUpgradeJob } from '../api/systemUpgrade'
+import { requestSystemUpgrade, SystemUpdateRequestError } from '../api/systemUpgrade'
 import { useStatus } from '../contexts/status'
-import { compareSystemVersions } from '../lib/systemUpdate'
+import {
+  beginUpgradeTracking, getCheckedUpgradeSelection, getUpgradeOutcome, getUpgradeReloadTracking, isActiveUpgradeJob,
+  isRetryableUpgradeStatus, matchesUpgradeJob, readUpgradeTracking, writeUpgradeTracking,
+  type SystemReleaseSummary, type SystemUpgradeData, type SystemUpgradeJob, type UpgradeSelection, type UpgradeTracking,
+} from '../lib/systemUpdate'
 import { i18n } from '../locales'
 
-const buildVersion: string | undefined = import.meta.env.VITE_APP_VERSION?.trim()
+const buildVersion: string | undefined = import.meta.env.PROD ? import.meta.env.VITE_APP_VERSION?.trim() : undefined
 const pollInterval = 3_000
-const submissionWindow = 30_000
-const stableTag = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
-const discoveryError = '无法检查可安装版本，请稍后重试。'
-const submissionError = '无法启动系统升级，请稍后重试。'
-const inProgressMessage = '已有升级任务正在进行。'
-const releaseChangedMessage = '当前发布的可安装版本已变化，请重新检查更新。'
+const pollTimeout = 12 * 60_000
+const pollRequestTimeout = 8_000
+const requestTimeout = 25_000
+const selectionChanged = '升级状态已变化，请重新检查后再确认。'
+const stateUnavailable = '升级任务状态暂不可用，请稍后重新查询。'
 const jobLabels = {
   downloading: '正在下载更新…',
   restarting: '正在重启服务…',
@@ -22,150 +24,151 @@ const jobLabels = {
   failed: '系统升级失败。',
   rolled_back: '升级失败，已回滚。',
 } satisfies Record<SystemUpgradeJob['status'], string>
-const mismatchMessage = '当前运行版本与升级目标不一致。'
-
-type UpgradeVersions = { from: string; target: string }
-type TrackedUpgrade = UpgradeVersions & { pendingUntil?: number; previousJob?: string; reloaded?: boolean }
-type Operation = { kind: 'check' | 'poll' } | { kind: 'start'; versions: UpgradeVersions; previousJob?: string }
-
-function readTracking(key?: string): TrackedUpgrade | undefined {
-  if (!key) return undefined
-  try {
-    const saved = sessionStorage.getItem(key)
-    const tracking = saved ? JSON.parse(saved) as TrackedUpgrade : undefined
-    if (typeof tracking?.from === 'string' && typeof tracking.target === 'string') return tracking
-  } catch {
-    // The server's job still restores progress if session storage is unavailable.
-  }
+const pauseMessages = {
+  authorization: '无法继续读取升级状态，请使用超级管理员账号重新登录。',
+  unconfirmed: '无法确认升级结果，请重新查询任务状态，不要重复提交。',
+  timeout: '等待升级结果超时，请重新查询任务状态。',
+  version_mismatch: '当前运行版本与升级目标不一致。',
 }
 
-function isBusy(job: SystemUpgradeJob) {
-  return job.status === 'downloading' || job.status === 'restarting' || job.status === 'verifying'
-}
+type PauseReason = keyof typeof pauseMessages
+type WaitReason = 'connection' | 'state'
+type Request = { kind: 'check'; manual?: boolean } | { kind: 'status' } |
+  { kind: 'start'; selection: UpgradeSelection } | { kind: 'poll'; id: string; timeout: number }
 
-function sameVersion(left: string, right: string) {
-  return left.trim().replace(/^v/i, '') === right.trim().replace(/^v/i, '')
-}
-
-function jobKey(job: SystemUpgradeJob) {
-  return JSON.stringify([job.from_version, job.target_version, job.status, job.updated_at])
-}
-
-function jobLabel(job: SystemUpgradeJob, current: string) {
-  return job.status === 'succeeded' && !sameVersion(current, job.target_version) ? mismatchMessage : jobLabels[job.status]
-}
-
-function jobError(job: SystemUpgradeJob) {
-  if ((job.status === 'failed' || job.status === 'rolled_back') && typeof job.error === 'string') return job.error
-}
-
-export function useSystemUpgrade(rootId?: number) {
-  const storageKey = rootId === undefined ? undefined : `jiewai.upgrade.pending:${rootId}`
+export function useSystemUpgrade(rootId: number | undefined, active: boolean, receiveSummary: (summary: SystemReleaseSummary | undefined, checked: boolean) => void) {
+  const storageKey = rootId === undefined ? undefined : `jiewai.upgrade.job:${rootId}`
   const { reload } = useStatus()
-  const [tracking, setTracking] = useState(() => readTracking(storageKey))
+  const [tracking, setTracking] = useState(() => storageKey ? readUpgradeTracking(storageKey) : undefined)
   const tracked = useRef(tracking)
-  const [snapshot, setSnapshot] = useState<SystemUpgradeData>()
-  const [available, setAvailable] = useState<string>()
-  const [checkMessage, setCheckMessage] = useState<string>()
-  const [reconnecting, setReconnecting] = useState(false)
-  const [operation, setOperation] = useState<'check' | 'start'>()
   const inFlight = useRef<AbortController | null>(null)
+  const [snapshot, setSnapshot] = useState<SystemUpgradeData>()
+  const [selection, setSelection] = useState<UpgradeSelection>()
+  const [checkMessage, setCheckMessage] = useState<string>()
+  const [pollingId, setPollingId] = useState<string>()
+  const [paused, setPaused] = useState<PauseReason>()
+  const [waiting, setWaiting] = useState<WaitReason>()
+  const [operation, setOperation] = useState<'check' | 'status' | 'start'>()
 
-  const remember = useCallback((next?: TrackedUpgrade) => {
+  const remember = useCallback((next?: UpgradeTracking) => {
     tracked.current = next
     setTracking(next)
-    if (!storageKey) return false
-    try {
-      if (next) sessionStorage.setItem(storageKey, JSON.stringify(next))
-      else sessionStorage.removeItem(storageKey)
-      return true
-    } catch {
-      return false
-    }
-  }, [storageKey])
+  }, [])
 
-  const acceptStatus = useCallback((data: SystemUpgradeData) => {
-    setSnapshot(data)
-    setReconnecting(false)
-    const { job, current_version } = data
-    const previous = tracked.current
-    if (job && isBusy(job)) {
-      if (!previous || previous.pendingUntil || previous.from !== job.from_version || previous.target !== job.target_version) {
-        remember({ from: job.from_version, target: job.target_version })
+  const pause = useCallback((reason: PauseReason) => {
+    setPollingId(undefined)
+    setPaused(reason)
+    setWaiting(undefined)
+    toast.warning(i18n.t(pauseMessages[reason]))
+  }, [])
+
+  const follow = useCallback((expected: UpgradeTracking, reason?: WaitReason) => {
+    setPollingId(expected.request_id)
+    setPaused(undefined)
+    setWaiting(reason)
+    return true
+  }, [])
+
+  const run = useCallback(async (next: Request) => {
+    if (!active || !storageKey) return false
+    if (inFlight.current) return next.kind === 'poll'
+    let submission: UpgradeTracking | undefined
+    if (next.kind === 'start') {
+      if (tracked.current) return false
+      submission = beginUpgradeTracking(storageKey, next.selection)
+      if (!submission) {
+        toast.danger(i18n.t('无法在此浏览器保存升级跟踪信息，未提交升级。'))
+        return false
       }
-      return
+      remember(submission)
     }
-    if (!previous) return
+    const expected = tracked.current
+    if ((next.kind === 'check' && expected) || (next.kind === 'status' && !expected) ||
+      (next.kind === 'poll' && expected?.request_id !== next.id)) return false
 
-    // A POST that lost its response can still be accepted after a status read.
-    const matches = job && sameVersion(job.from_version, previous.from) && sameVersion(job.target_version, previous.target) &&
-      jobKey(job) !== previous.previousJob
-    if (!matches && data.enabled && previous.pendingUntil && Date.now() < previous.pendingUntil) return
-    if (!job || !matches) {
-      remember()
-      if (previous.pendingUntil) toast.danger(i18n.t(submissionError))
-      return
-    }
-    if (job.status === 'succeeded' && sameVersion(current_version, job.target_version)) {
-      // The refreshed bundle restores the completed job and shows the toast once.
-      if (import.meta.env.PROD && buildVersion && !sameVersion(buildVersion, current_version) && !previous.reloaded &&
-        remember({ ...previous, reloaded: true })) {
-        window.location.reload()
-        return
-      }
-      remember()
-      toast.success(i18n.t('系统已升级至 {{version}}。', { version: job.target_version }))
-      void reload()
-      return
-    }
-    remember()
-    if (job.status === 'succeeded') return
-    const error = jobError(job)
-    if (error === releaseChangedMessage || error === i18n.t(releaseChangedMessage)) setAvailable(undefined)
-    toast.danger(i18n.t(jobLabels[job.status]), { description: error ? i18n.t(error) : undefined })
-  }, [reload, remember])
-
-  const run = useCallback(async (next: Operation) => {
-    if (!storageKey || inFlight.current) return
     const controller = new AbortController()
-    const { signal } = controller
     inFlight.current = controller
-    if (next.kind !== 'poll') setOperation(next.kind)
-    const timeout = window.setTimeout(() => controller.abort(), next.kind === 'poll' ? 8_000 : 25_000)
-    const discover = next.kind === 'check' && !tracked.current
-    if (next.kind === 'check') {
-      setAvailable(undefined)
+    const timeout = window.setTimeout(() => controller.abort(), next.kind === 'poll' ? next.timeout : requestTimeout)
+    if (next.kind !== 'poll') {
+      setOperation(next.kind)
+      setSelection(undefined)
       setCheckMessage(undefined)
     }
-    if (next.kind === 'start') {
-      remember({ ...next.versions, previousJob: next.previousJob, pendingUntil: Date.now() + submissionWindow })
-    }
     try {
-      const { data } = await requestSystemUpgrade({ signal, version: next.kind === 'start' ? next.versions.target : undefined })
-      if (inFlight.current !== controller) return
-      acceptStatus(data)
-      if (discover && data.enabled && !tracked.current) {
-        const { data: release, message } = await requestSystemUpgrade({ check: true, signal })
-        if (inFlight.current !== controller) return
-        acceptStatus(release)
-        if (message) setCheckMessage(message)
-        else if (typeof release.available_version === 'string') setAvailable(release.available_version)
+      const { data, message } = await requestSystemUpgrade(submission
+        ? { submission, signal: controller.signal }
+        : { check: next.kind === 'check', signal: controller.signal })
+      if (inFlight.current !== controller) return false
+      // A 202 is only admission. Confirm the persisted outcome with local GET.
+      if (submission) return follow(submission)
+
+      setSnapshot(data)
+      receiveSummary(data, next.kind === 'check')
+      if (next.kind === 'check') {
+        setPaused(undefined)
+        setSelection(getCheckedUpgradeSelection(data))
+        if (next.manual) {
+          const detail = message || (data.unavailable_reason === 'state_unavailable' ? stateUnavailable
+            : data.unavailable_reason === 'unavailable' ? '无法检查可安装版本，请稍后重试。'
+              : data.release_status === 'unavailable' ? '检查更新失败，请稍后重试。' : '')
+          if (detail) toast.danger(i18n.t(detail))
+          else toast.success(i18n.t('版本检查完成。'))
+        }
+        return false
       }
-    } catch (cause) {
-      if (inFlight.current !== controller) return
-      const error = cause instanceof ApiError ? cause : undefined
-      const concurrent = next.kind === 'start' && error?.status === 409 &&
-        (error.message === inProgressMessage || error.message === i18n.t(inProgressMessage))
-      if (next.kind === 'start' && error?.message && error.status !== 401 && !concurrent) {
+
+      if (!expected) return false
+      const outcome = getUpgradeOutcome(data, expected)
+      if (outcome === 'unknown' || outcome === 'version_mismatch') {
+        pause(outcome === 'unknown' ? 'unconfirmed' : outcome)
+        return false
+      }
+      // The journal is also unavailable briefly during a healthy handoff.
+      if (outcome === 'state_unavailable') return follow(expected, 'state')
+      if (outcome === 'active') return follow(expected)
+
+      setPollingId(undefined)
+      setPaused(undefined)
+      setWaiting(undefined)
+      if (outcome === 'succeeded') {
+        const marked = getUpgradeReloadTracking(data, expected, buildVersion)
+        if (marked && writeUpgradeTracking(storageKey, marked)) {
+          remember(marked)
+          window.location.reload()
+          return false
+        }
+        toast.success(i18n.t('系统已升级至 {{version}}。', { version: expected.version }))
+      } else {
+        toast.danger(i18n.t(jobLabels[outcome]), { description: data.job?.error ? i18n.t(data.job.error) : undefined })
+      }
+      writeUpgradeTracking(storageKey)
+      remember()
+      void reload()
+      return false
+    } catch (error) {
+      if (inFlight.current !== controller) return false
+      const failure = error instanceof SystemUpdateRequestError ? error : undefined
+      if (next.kind === 'check') receiveSummary(undefined, true)
+      if (failure?.authorizationLost) {
+        pause('authorization')
+      } else if (next.kind === 'start' && failure?.rejected) {
+        // The server definitively rejected this selection; another check is required.
+        writeUpgradeTracking(storageKey)
         remember()
-        setAvailable(undefined)
-        toast.danger(i18n.t(error.message))
-      } else if (tracked.current) {
-        if (concurrent) toast.warning(i18n.t(inProgressMessage))
-        else setReconnecting(true)
-      } else if (error?.status !== 404) {
-        setCheckMessage(error?.message || discoveryError)
+        const detail = failure.message || (failure.status === 409 ? selectionChanged : '所选版本当前不可安装，请重新检查更新。')
+        setCheckMessage(detail)
+        toast.danger(i18n.t(detail))
+      } else if (expected && (next.kind === 'start' || isRetryableUpgradeStatus(failure?.status))) {
+        // A lost or unclear POST response starts status reads, never a second POST.
+        return follow(expected, 'connection')
+      } else if (expected) {
+        pause('unconfirmed')
+      } else {
+        const detail = failure?.message || (controller.signal.aborted ? '检查更新超时，请稍后重试。' : '无法查询在线升级状态，请稍后重试。')
+        setCheckMessage(detail)
+        if (next.kind === 'check' && next.manual) toast.danger(i18n.t(detail))
       }
+      return false
     } finally {
       window.clearTimeout(timeout)
       if (inFlight.current === controller) {
@@ -173,52 +176,92 @@ export function useSystemUpgrade(rootId?: number) {
         if (next.kind !== 'poll') setOperation(undefined)
       }
     }
-  }, [acceptStatus, remember, storageKey])
+  }, [active, follow, pause, receiveSummary, reload, remember, storageKey])
 
   useEffect(() => {
-    if (!storageKey) return
-    const timer = window.setTimeout(() => void run({ kind: 'check' }), 0)
+    if (!active || !storageKey) return
+    const timer = window.setTimeout(() => void run(tracked.current ? { kind: 'status' } : { kind: 'check' }), 0)
     return () => {
       window.clearTimeout(timer)
       const controller = inFlight.current
       inFlight.current = null
       controller?.abort()
+      setSelection(undefined)
+      setPollingId(undefined)
+      setOperation(undefined)
+      setWaiting(undefined)
     }
-  }, [run, storageKey])
+  }, [active, run, storageKey])
 
-  const busy = Boolean(tracking)
-  const submitting = operation === 'start'
   useEffect(() => {
-    if (!busy || submitting) return
-    let active = true
+    const id = pollingId
+    if (!active || !id) return
+    let listening = true
+    const deadline = Date.now() + pollTimeout
     let timer = window.setTimeout(async function poll() {
-      await run({ kind: 'poll' })
-      if (active) timer = window.setTimeout(poll, pollInterval)
+      if (!listening || tracked.current?.request_id !== id) return
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) {
+        pause('timeout')
+        return
+      }
+      const again = await run({ kind: 'poll', id, timeout: Math.min(pollRequestTimeout, remaining) })
+      if (listening && again) timer = window.setTimeout(poll, Math.max(0, Math.min(pollInterval, deadline - Date.now())))
     }, pollInterval)
     return () => {
-      active = false
+      listening = false
       window.clearTimeout(timer)
     }
-  }, [busy, run, submitting])
+  }, [active, pause, pollingId, run])
 
-  const enabled = snapshot?.enabled === true
-  const currentVersion = snapshot?.current_version
   const job = snapshot?.job
-  const newer = currentVersion === 'v0.0.0' ? available !== currentVersion : compareSystemVersions(currentVersion, available) === -1
-  const targetVersion = enabled && available && stableTag.test(available) && newer ? available : undefined
   const checking = operation === 'check'
-  let status = job ? jobLabel(job, currentVersion ?? '') : undefined
-  if (tracking?.pendingUntil) status = '正在启动升级…'
-  if (reconnecting || (busy && !status)) status = '正在重新连接服务…'
+  const retrying = operation === 'status'
+  const submitting = operation === 'start'
+  const authorizationLost = paused === 'authorization'
+  const canCheck = active && !tracking && !retrying && !submitting && !authorizationLost
+  const canStart = canCheck && !checking && Boolean(selection)
+  const ownedJob = tracking && matchesUpgradeJob(job, tracking) ? job : undefined
+  const versions = tracking ? { from: ownedJob?.from_version, target: tracking.version }
+    : job ? { from: job.from_version, target: job.target_version } : undefined
+
+  let status: string | undefined
+  if (submitting) status = '正在启动升级…'
+  else if (retrying) status = '正在查询升级状态…'
+  else if (paused) status = pauseMessages[paused]
+  else if (waiting === 'state') status = '升级任务状态暂不可用，正在等待恢复…'
+  else if (waiting === 'connection') status = '正在重新连接服务…'
+  else if (tracking) status = ownedJob && isActiveUpgradeJob(ownedJob) ? jobLabels[ownedJob.status] : '正在查询升级状态…'
+  else if (snapshot?.unavailable_reason !== 'state_unavailable' && isActiveUpgradeJob(job)) status = '已有升级任务正在进行。'
 
   return {
-    busy, checking, enabled, submitting, checkMessage, currentVersion, targetVersion, status,
-    versions: tracking ?? (job ? { from: job.from_version, target: job.target_version } : undefined),
-    jobError: !busy && job ? jobError(job) : undefined,
-    check: () => { if (!busy) void run({ kind: 'check' }) },
-    start: () => {
-      if (!targetVersion || !currentVersion || busy || checking || submitting) return
-      void run({ kind: 'start', versions: { from: currentVersion, target: targetVersion }, previousJob: job ? jobKey(job) : undefined })
+    checking, retrying, submitting, canCheck, canStart, authorizationLost, checkMessage, selection, status, versions,
+    trackingId: tracking?.request_id,
+    unavailableReason: snapshot?.unavailable_reason ?? (snapshot?.enabled === false ? 'unmanaged' : 'unchecked'),
+    canRetryStatus: Boolean(tracking && paused && !authorizationLost && !operation),
+    check: () => { if (canCheck && !checking) void run({ kind: 'check', manual: true }) },
+    retryStatus: () => { if (tracking && paused && !authorizationLost && !operation) void run({ kind: 'status' }) },
+    start: async (confirmed: UpgradeSelection) => {
+      if (canStart && selection === confirmed) await run({ kind: 'start', selection: confirmed })
+      else toast.warning(i18n.t(selectionChanged))
+    },
+    stopTracking: (id: string) => {
+      if (!storageKey || tracked.current?.request_id !== id || submitting) return
+      if (!writeUpgradeTracking(storageKey)) {
+        toast.danger(i18n.t('无法清除此浏览器的升级跟踪信息。'))
+        return
+      }
+      const controller = inFlight.current
+      inFlight.current = null
+      controller?.abort()
+      remember()
+      setSelection(undefined)
+      setCheckMessage(undefined)
+      setPollingId(undefined)
+      setOperation(undefined)
+      setWaiting(undefined)
+      setPaused((reason) => reason === 'authorization' ? reason : undefined)
+      toast.info(i18n.t('已停止跟踪。此操作不会取消升级任务。'))
     },
   }
 }

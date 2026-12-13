@@ -1,7 +1,8 @@
 import { useRef, useState } from 'react'
+import type { OAuthProvider } from '../../../api/authFlows'
 
 type PersonalAction =
-  | 'profile' | 'password' | 'sendEmail' | 'bindEmail' | 'wechat' | 'github' | 'lark' | 'invite'
+  | 'profile' | 'password' | 'sendEmail' | 'bindEmail' | OAuthProvider | 'invite'
   | 'addToken' | 'deleteToken' | 'delete'
 
 export interface PersonalActions {

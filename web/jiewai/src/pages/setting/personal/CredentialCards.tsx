@@ -118,7 +118,7 @@ function SystemTokenRow({ item, canDelete, onDelete }: {
           {visible ? item.token : maskSystemToken(item.token)}
         </code>
         <p className='mt-0.5 text-xs text-muted'>
-          {item.created_time === 0 ? t('旧版令牌') : t('创建于 {{time}}', { time: formatTime(item.created_time) })}
+          {t('创建于 {{time}}', { time: formatTime(item.created_time) })}
         </p>
       </div>
       <div className='flex max-w-full flex-wrap gap-1'>

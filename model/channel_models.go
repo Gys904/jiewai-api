@@ -73,14 +73,6 @@ type channelModelState struct {
 	settings    map[string]storedModelSettings
 }
 
-func (channel *Channel) legacyModelSettings(config ChannelConfig) ModelSettings {
-	settings := ModelSettings{AllowFast: config.AllowFast && channeltype.SupportsFastPricing(channel.Type)}
-	if channel.SystemPrompt != nil {
-		settings.SystemPrompt = *channel.SystemPrompt
-	}
-	return settings
-}
-
 func (channel *Channel) readModelSettings() (map[string]storedModelSettings, error) {
 	settings := make(map[string]storedModelSettings)
 	if channel.ModelSettingsJSON != "" {
@@ -91,12 +83,9 @@ func (channel *Channel) readModelSettings() (map[string]storedModelSettings, err
 	return settings, nil
 }
 
-func (channel *Channel) GetModelSettings(name string, config ChannelConfig) ModelSettings {
-	if name == "" || channel.Type == channeltype.Proxy {
+func (channel *Channel) GetModelSettings(name string) ModelSettings {
+	if name == "" || channel.Type == channeltype.Proxy || channel.ModelSettingsJSON == "" {
 		return ModelSettings{}
-	}
-	if channel.ModelSettingsJSON == "" {
-		return channel.legacyModelSettings(config)
 	}
 	values, err := channel.readModelSettings()
 	if err != nil {
@@ -132,16 +121,6 @@ func (channel *Channel) readManagedModels() (channelModelState, error) {
 	}
 	delete(state.mapping, "")
 	delete(state.drafts, "")
-	if channel.ModelSettingsJSON == "" {
-		// Copy legacy defaults to existing models on the first managed write.
-		config, _ := channel.LoadConfig()
-		defaults := channel.legacyModelSettings(config)
-		if defaults != (ModelSettings{}) {
-			for name := range state.entries() {
-				state.settings[name] = storedModelSettings{ModelSettings: defaults}
-			}
-		}
-	}
 	return state, nil
 }
 
@@ -236,7 +215,7 @@ func ImportManagedModels(ctx context.Context, channelID int, inputs []ManagedMod
 				return ErrInvalidManagedModel
 			}
 			state.drafts[name] = upstream
-			state.clearCapabilities(name) // A legacy allowlist edit may have left orphaned settings.
+			state.clearCapabilities(name)
 			entries[name] = ManagedModel{Name: name, Upstream: upstream}
 		}
 		return nil
@@ -264,7 +243,7 @@ func UpdateManagedModel(ctx context.Context, channelID int, update ManagedModelU
 		if update.SystemPrompt != nil {
 			next.SystemPrompt = *update.SystemPrompt
 		}
-		// Preserve exact legacy names when the corresponding field was left alone.
+		// Normalize edits without changing fields on a status-only update.
 		if next.Name != current.Name {
 			next.Name = strings.TrimSpace(next.Name)
 		}
@@ -410,7 +389,7 @@ func writeManagedModels(ctx context.Context, channelID int, change func(*gorm.DB
 	var channel Channel
 	var routingChanged bool
 	if err := channelWriteTransaction(DB.WithContext(ctx), func(tx *gorm.DB) error {
-		if err := lockChannels(tx).Select("id", "type", "status", "group", "priority", "models", "model_mapping", "draft_models", "model_settings", "config", "other", "system_prompt").
+		if err := lockChannels(tx).Select("id", "type", "status", "group", "priority", "models", "model_mapping", "draft_models", "model_settings", "config").
 			Take(&channel, "id = ?", channelID).Error; err != nil {
 			return err
 		}
@@ -433,7 +412,7 @@ func writeManagedModels(ctx context.Context, channelID int, change func(*gorm.DB
 		empty := after.active == "" && after.mapping == "" && after.drafts == ""
 		activeChanged := empty || before.active != after.active
 		mappingChanged := empty || before.mapping != after.mapping
-		settingsChanged := channel.ModelSettingsJSON == "" || before.settings != after.settings
+		settingsChanged := before.settings != after.settings
 		updates := make(map[string]any, 4)
 		if activeChanged {
 			updates["models"] = after.active

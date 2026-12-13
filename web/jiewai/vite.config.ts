@@ -21,12 +21,12 @@ export default defineConfig(({ command }) => {
     server: {
       proxy: {
         '/api': {
-          target: process.env.VITE_PROXY_TARGET ?? 'https://jiewai.net',
+          target: process.env.VITE_PROXY_TARGET ?? 'http://167.104.165.18:3000',
           changeOrigin: true,
           cookieDomainRewrite: 'localhost',
         },
         '/v1': {
-          target: process.env.VITE_PROXY_TARGET ?? 'https://jiewai.net',
+          target: process.env.VITE_PROXY_TARGET ?? 'http://167.104.165.18:3000',
           changeOrigin: true,
         },
       },

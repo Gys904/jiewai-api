@@ -65,7 +65,7 @@ interface ModelTestResult {
 
 type ModelGroupInput = Pick<ModelGroup, 'name' | 'model_names'>
 
-const MODEL_PATH = '/api/model'
+const MODEL_PATH = '/api/admin/model'
 const channelModelsPath = (channelId: number) => `${MODEL_PATH}/channels/${channelId}/models`
 const modelGroupsPath = `${MODEL_PATH}/groups`
 

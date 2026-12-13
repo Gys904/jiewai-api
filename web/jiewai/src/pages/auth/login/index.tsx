@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { Link, Navigate, useLocation, useSearchParams } from 'react-router'
 import { Checkbox, Form, Input, Label, Separator, TextField, toast } from '@heroui/react'
 import { Icon } from '@iconify/react/offline'
-import { type OAuthProvider } from '../../../api/authFlows'
+import { isTurnstileError, type OAuthProvider } from '../../../api/authFlows'
 import { ApiError } from '../../../api/client'
 import { PendingButton } from '../../../components/common/PendingButton'
 import { useAuth } from '../../../contexts/auth'
@@ -12,9 +12,9 @@ import { AuthLayout } from '../../../layouts/AuthLayout'
 import { AuthMessage, AuthStatusMessage } from '../AuthMessage'
 import { PasswordField } from '../PasswordField'
 import { startOAuth } from '../oauth/startOAuth'
-import { DEFAULT_LANDING, getLocalPath, PERSONAL_SETTINGS, storeOAuthReturnPath } from '../redirect'
-import { feishuIcon, githubIcon } from './providerIcons'
-import { WeChatLogin } from './WeChatLogin'
+import { DEFAULT_LANDING, getLocalPath, PERSONAL_SETTINGS } from '../redirect'
+import { TurnstileWidget } from '../TurnstileWidget'
+import { githubIcon, googleIcon } from './providerIcons'
 
 const REMEMBERED_ACCOUNT_KEY = 'jiewai.rememberedAccount'
 
@@ -30,7 +30,7 @@ function storeRememberedAccount(account?: string) {
 export function LoginPage() {
   const { t } = useTranslation()
   const { user, loading, login } = useAuth()
-  const { status } = useStatus()
+  const { status, reload } = useStatus()
   const location = useLocation()
   const [searchParams] = useSearchParams()
   const navigation = location.state as { from?: { pathname?: string; search?: string; hash?: string } } | null
@@ -47,44 +47,54 @@ export function LoginPage() {
   const [password, setPassword] = useState('')
   const [pending, setPending] = useState<'password' | OAuthProvider | null>(null)
   const [changeDefaultPassword, setChangeDefaultPassword] = useState(false)
+  const [turnstileToken, setTurnstileToken] = useState<{ widgetKey: string; value: string } | null>(null)
+  const [challengeAttempt, setChallengeAttempt] = useState(0)
 
   if (user && pending !== 'password') {
     if (changeDefaultPassword) return <Navigate to={PERSONAL_SETTINGS} replace state={{ changeDefaultPassword: true }} />
     return <Navigate to={from ?? DEFAULT_LANDING} replace />
   }
 
+  const needsChallenge = status?.turnstile_check === true
+  const siteKey = status?.turnstile_site_key?.trim() ?? ''
+  const widgetKey = `${siteKey}:${challengeAttempt}`
+  const token = needsChallenge && turnstileToken?.widgetKey === widgetKey ? turnstileToken.value : undefined
+  const challengeRequired = needsChallenge && !token
+
   async function onSubmit(event: SyntheticEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (pending || loading || !username || !password) return
+    if (pending || loading || !username || !password || challengeRequired) return
     setPending('password')
     try {
-      // Legacy usernames can contain whitespace, which is significant in the server's lookup.
-      const account = await login(username, password)
+      const account = await login(username, password, token)
       if (rememberAccount) storeRememberedAccount(username)
       setChangeDefaultPassword(account.username === 'root' && password === '123456')
     } catch (err) {
       toast.danger(t(err instanceof ApiError ? err.message : '登录失败，请稍后重试'))
+      if (isTurnstileError(err)) await reload()
     } finally {
+      setTurnstileToken(null)
+      setChallengeAttempt((value) => value + 1)
       setPending(null)
     }
   }
 
   async function onStartOAuth(provider: OAuthProvider) {
-    if (!status || pending || loading) return
+    if (pending || loading) return
     setPending(provider)
-    storeOAuthReturnPath(from)
     try {
-      await startOAuth(provider, status)
+      await startOAuth(provider, 'login', from)
     } catch (err) {
-      storeOAuthReturnPath()
-      toast.danger(t(err instanceof Error ? err.message : '无法发起授权，请稍后重试'))
+      toast.danger(t(err instanceof ApiError ? err.message : '无法发起授权，请稍后重试'))
       setPending(null)
     }
   }
 
-  const hasGitHub = Boolean(status?.github_oauth && status.github_client_id)
-  const hasLark = Boolean(status?.lark_client_id)
-  const hasWeChat = status?.wechat_login === true
+  const providers = [
+    { id: 'github', name: 'GitHub', label: 'GitHub 登录', icon: githubIcon, ready: status?.github_oauth },
+    { id: 'google', name: 'Google', label: 'Google 登录', icon: googleIcon, ready: status?.google_oauth },
+  ] as const
+  const readyProviders = providers.filter(({ ready }) => ready === true)
   const busy = loading || pending !== null
 
   return (
@@ -122,20 +132,27 @@ export function LoginPage() {
             </Link>
           </div>
         </div>
+        {needsChallenge && (
+          <TurnstileWidget
+            key={widgetKey}
+            siteKey={siteKey}
+            onTokenChange={(value) => setTurnstileToken(value ? { widgetKey, value } : null)}
+          />
+        )}
         <PendingButton
           type='submit'
           variant='primary'
           fullWidth
           className='min-h-11 text-base font-normal'
           isPending={pending === 'password'}
-          isDisabled={loading || (busy && pending !== 'password')}
+          isDisabled={loading || (busy && pending !== 'password') || challengeRequired}
         >
           {t('登录')}
         </PendingButton>
       </Form>
 
       {!status && <AuthStatusMessage />}
-      {(hasGitHub || hasLark || hasWeChat) && (
+      {readyProviders.length > 0 && (
         <section aria-labelledby='other-sign-in-title' className='flex flex-col gap-2'>
           <div className='flex items-center gap-3 pb-1 text-xs text-muted'>
             <Separator isDecorative className='min-w-0 flex-1' />
@@ -143,29 +160,17 @@ export function LoginPage() {
             <Separator isDecorative className='min-w-0 flex-1' />
           </div>
           <div className='auth-providers'>
-            {hasGitHub && (
+            {readyProviders.map(({ id, name, label, icon }) => (
               <PendingButton
-                variant='outline' aria-label={t('GitHub 登录')}
-                isPending={pending === 'github'}
-                isDisabled={loading || (busy && pending !== 'github')}
-                onPress={() => void onStartOAuth('github')}
+                key={id} variant='outline' aria-label={t(label)}
+                isPending={pending === id}
+                isDisabled={loading || (pending !== null && pending !== id)}
+                onPress={() => void onStartOAuth(id)}
               >
-                <Icon icon={githubIcon} aria-hidden className='size-4 shrink-0' />
-                GitHub
+                <Icon icon={icon} aria-hidden className='size-4 shrink-0' />
+                {name}
               </PendingButton>
-            )}
-            {hasLark && (
-              <PendingButton
-                variant='outline' aria-label={t('飞书登录')}
-                isPending={pending === 'lark'}
-                isDisabled={loading || (busy && pending !== 'lark')}
-                onPress={() => void onStartOAuth('lark')}
-              >
-                <Icon icon={feishuIcon} aria-hidden className='size-4 shrink-0' />
-                {t('飞书')}
-              </PendingButton>
-            )}
-            {hasWeChat && <WeChatLogin qrCode={status?.wechat_qrcode ?? ''} isDisabled={busy} />}
+            ))}
           </div>
         </section>
       )}

@@ -9,7 +9,7 @@ const (
 	OpenAISB
 	OpenAIMax
 	OhMyGPT
-	Custom
+	reservedType8 // Keep later provider IDs unchanged.
 	Ails
 	AIProxy
 	PaLM

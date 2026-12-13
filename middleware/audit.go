@@ -100,6 +100,14 @@ func noteAuditSystemToken(c *gin.Context, user *model.User, tokenID string) {
 	}
 }
 
+// NoteOAuthAuditBind is called only after consuming a binding attempt for the current session.
+func NoteOAuthAuditBind(c *gin.Context) {
+	if observation := getAuditObservation(c); observation != nil && observation.actorSource == auditLogin {
+		observation.log.Action = strings.TrimSuffix(observation.log.Action, "_login") + "_bind"
+		observation.actorSource = auditAuthenticated
+	}
+}
+
 // NoteOAuthAuditUser attributes the event once the callback has resolved a
 // local user. Failed callbacks with no local identity remain anonymous.
 func NoteOAuthAuditUser(c *gin.Context, user *model.User) {

@@ -72,10 +72,10 @@ func TestManagedModelCapabilityJSON(t *testing.T) {
 func TestManagedModelCapabilityBindingAndVersion(t *testing.T) {
 	const alias, sibling, pro, flash = "public-model", "other-model", "gemini-3.1-pro-preview", "gemini-3-flash-preview"
 	mapping := encodeManagedModelMap(map[string]string{alias: pro, sibling: pro})
-	prompt := "legacy prompt"
+	const prompt = "model prompt"
 	channel := Channel{
 		Id: 19, Type: channeltype.Gemini, Models: alias + "," + sibling, ModelMapping: &mapping,
-		SystemPrompt: &prompt, Config: `{"api_version":"v1"}`,
+		ModelSettingsJSON: fmt.Sprintf(`{%q:{"system_prompt":%q}}`, alias, prompt), Config: `{"api_version":"v1"}`,
 	}
 	lookup := func(channel *Channel, name string) ManagedModel {
 		t.Helper()
@@ -92,10 +92,10 @@ func TestManagedModelCapabilityBindingAndVersion(t *testing.T) {
 		return ManagedModel{}
 	}
 
-	legacy := lookup(&channel, alias)
-	legacyHash := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf(`19/%d/true/"public-model"/"gemini-3.1-pro-preview"/false/"legacy prompt"`, channeltype.Gemini))))
-	if legacy.Version != legacyHash || legacy.Capabilities != nil || !reflect.DeepEqual(legacy.ChatReasoningLevels, []string{"low", "medium", "high"}) {
-		t.Fatalf("legacy alias changed: %+v", legacy)
+	baseline := lookup(&channel, alias)
+	baselineHash := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf(`19/%d/true/"public-model"/"gemini-3.1-pro-preview"/false/"model prompt"`, channeltype.Gemini))))
+	if baseline.Version != baselineHash || baseline.Capabilities != nil || !reflect.DeepEqual(baseline.ChatReasoningLevels, []string{"low", "medium", "high"}) {
+		t.Fatalf("unexpected alias without a capability declaration: %+v", baseline)
 	}
 	state, err := channel.readManagedModels()
 	if err != nil {
@@ -114,10 +114,10 @@ func TestManagedModelCapabilityBindingAndVersion(t *testing.T) {
 	state.replace(current, next)
 	apply(state)
 	declared := lookup(&channel, alias)
-	if declared.Version == legacy.Version || !reflect.DeepEqual(declared.Capabilities, next.Capabilities) || declared.SystemPrompt != prompt {
-		t.Fatalf("capabilities or legacy settings did not round trip: %+v", declared)
+	if declared.Version == baseline.Version || !reflect.DeepEqual(declared.Capabilities, next.Capabilities) || declared.SystemPrompt != prompt {
+		t.Fatalf("capabilities or per-model settings did not round trip: %+v", declared)
 	}
-	if got := channel.GetModelSettings(alias, ChannelConfig{}); got.SystemPrompt != prompt {
+	if got := channel.GetModelSettings(alias); got.SystemPrompt != prompt {
 		t.Fatalf("routing settings lost the prompt: %+v", got)
 	}
 	reordered := declared
@@ -125,7 +125,7 @@ func TestManagedModelCapabilityBindingAndVersion(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(reordered.Capabilities, declared.Capabilities) || channel.managedModelVersion(reordered) != declared.Version {
 		t.Fatalf("reordering capability values changed the declaration: %+v (%v)", reordered.Capabilities, err)
 	}
-	if _, err := channel.expectedManagedModel(state.entries(), alias, legacy.Version); !errors.Is(err, ErrManagedModelConflict) {
+	if _, err := channel.expectedManagedModel(state.entries(), alias, baseline.Version); !errors.Is(err, ErrManagedModelConflict) {
 		t.Fatalf("previous version accepted after setting capabilities: %v", err)
 	}
 	if got := channel.ChatReasoningTranslationLevels(alias); !reflect.DeepEqual(got, []string{"medium"}) {
@@ -140,19 +140,19 @@ func TestManagedModelCapabilityBindingAndVersion(t *testing.T) {
 		t.Fatal("declaration leaked between channels")
 	}
 
-	legacyEdit := channel
+	channelEdit := channel
 	remapped := encodeManagedModelMap(map[string]string{alias: flash, sibling: pro})
-	legacyEdit.ModelMapping = &remapped
-	if edited := lookup(&legacyEdit, alias); edited.Capabilities != nil || !reflect.DeepEqual(edited.ChatReasoningLevels, []string{"minimal", "low", "medium", "high"}) || legacyEdit.ChatReasoningTranslationLevels(alias) != nil {
+	channelEdit.ModelMapping = &remapped
+	if edited := lookup(&channelEdit, alias); edited.Capabilities != nil || !reflect.DeepEqual(edited.ChatReasoningLevels, []string{"minimal", "low", "medium", "high"}) || channelEdit.ChatReasoningTranslationLevels(alias) != nil {
 		t.Fatalf("old declaration exposed after remapping: %+v", edited)
 	}
-	legacyEdit.ModelMapping, legacyEdit.Type = &mapping, channeltype.GeminiOpenAICompatible
-	if edited := lookup(&legacyEdit, alias); edited.Capabilities != nil || edited.ChatReasoningLevels != nil || legacyEdit.ChatReasoningTranslationLevels(alias) != nil {
+	channelEdit.ModelMapping, channelEdit.Type = &mapping, channeltype.GeminiOpenAICompatible
+	if edited := lookup(&channelEdit, alias); edited.Capabilities != nil || edited.ChatReasoningLevels != nil || channelEdit.ChatReasoningTranslationLevels(alias) != nil {
 		t.Fatalf("old declaration exposed after provider change: %+v", edited)
 	}
-	legacyEdit = channel
-	legacyEdit.Config = `{"api_version":"v1alpha"}`
-	if edited := lookup(&legacyEdit, alias); edited.ChatReasoningLevels != nil || legacyEdit.ChatReasoningTranslationLevels(alias) != nil {
+	channelEdit = channel
+	channelEdit.Config = `{"api_version":"v1alpha"}`
+	if edited := lookup(&channelEdit, alias); edited.ChatReasoningLevels != nil || channelEdit.ChatReasoningTranslationLevels(alias) != nil {
 		t.Fatalf("unverified API version still exposes translation: %+v", edited)
 	}
 
@@ -181,27 +181,23 @@ func TestManagedModelCapabilityRequiresVerifiedGeminiChatRoute(t *testing.T) {
 	config.GeminiVersion = "v1"
 	t.Cleanup(func() { config.GeminiVersion = previous })
 	const pro, flash = "gemini-3.1-pro-preview", "gemini-3-flash-preview"
-	legacyVersion, unverified := "v1beta", "v1alpha"
 	for _, tc := range []struct {
 		name     string
 		provider int
 		upstream string
 		config   string
-		other    *string
 		want     []string
 	}{
-		{"default version", channeltype.Gemini, pro, "", nil, []string{"low", "medium", "high"}},
-		{"saved legacy version", channeltype.Gemini, flash, "", &legacyVersion, []string{"minimal", "low", "medium", "high"}},
-		{"config version takes precedence", channeltype.Gemini, flash, `{"api_version":"v1beta"}`, &unverified, []string{"minimal", "low", "medium", "high"}},
-		{"unverified configured version", channeltype.Gemini, pro, `{"api_version":"v1alpha"}`, &legacyVersion, nil},
-		{"unverified legacy version", channeltype.Gemini, flash, "", &unverified, nil},
-		{"other Gemini ID", channeltype.Gemini, pro + "-latest", "", nil, nil},
-		{"Vertex", channeltype.VertextAI, flash, "", nil, nil},
-		{"Gemini OpenAI-compatible", channeltype.GeminiOpenAICompatible, pro, "", nil, nil},
-		{"OpenAI", channeltype.OpenAI, pro, "", nil, nil},
+		{"default version", channeltype.Gemini, pro, "", []string{"low", "medium", "high"}},
+		{"configured version", channeltype.Gemini, flash, `{"api_version":"v1beta"}`, []string{"minimal", "low", "medium", "high"}},
+		{"unverified config overrides default", channeltype.Gemini, pro, `{"api_version":"v1alpha"}`, nil},
+		{"other Gemini ID", channeltype.Gemini, pro + "-latest", "", nil},
+		{"Vertex", channeltype.VertextAI, flash, "", nil},
+		{"Gemini OpenAI-compatible", channeltype.GeminiOpenAICompatible, pro, "", nil},
+		{"OpenAI", channeltype.OpenAI, pro, "", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			channel := Channel{Type: tc.provider, Models: tc.upstream, Config: tc.config, Other: tc.other}
+			channel := Channel{Type: tc.provider, Models: tc.upstream, Config: tc.config}
 			entries, err := channel.ManagedModels()
 			if err != nil || len(entries) != 1 || !reflect.DeepEqual(entries[0].ChatReasoningLevels, tc.want) {
 				t.Fatalf("managed entries = %+v (%v), want verified levels %v", entries, err, tc.want)

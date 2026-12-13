@@ -9,7 +9,7 @@ export interface AuthContextValue {
   profile: User | null
   profileError: string | true | null
   refreshingProfile: boolean
-  login: (username: string, password: string) => Promise<User>
+  login: (username: string, password: string, turnstile?: string) => Promise<User>
   logout: () => Promise<void>
   refresh: (options?: { afterWrite?: boolean }) => Promise<boolean>
   patchProfile: (userId: number, changes: Partial<Pick<User, 'username' | 'display_name' | 'email'>>) => void

@@ -4,6 +4,10 @@ const (
 	ProxyPathPrefix       = "/jiewai-api/proxy/"
 	AnthropicMessagesPath = "/v1/messages"
 	GeminiModelsPath      = "/v1beta/models"
+
+	webChatPathPrefix      = "/api/chat"
+	WebChatModelsPath      = webChatPathPrefix + "/models"
+	WebChatCompletionsPath = webChatPathPrefix + "/completions"
 )
 
 const (

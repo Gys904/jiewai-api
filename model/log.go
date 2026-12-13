@@ -3,7 +3,6 @@ package model
 import (
 	"context"
 	"fmt"
-	"strconv"
 
 	"gorm.io/gorm"
 
@@ -107,8 +106,6 @@ type LogPrices struct {
 	CacheWritePrice     *float64 `json:"cache_write_price,omitempty"`
 	CacheLongWritePrice *float64 `json:"cache_long_write_price,omitempty"`
 	GroupRatio          *float64 `json:"group_ratio,omitempty"`
-	ModelRatio          *float64 `json:"model_ratio,omitempty"`
-	CompletionRatio     *float64 `json:"completion_ratio,omitempty"`
 	Version             string   `json:"version,omitempty"`
 	Currency            string   `json:"currency,omitempty"`
 }
@@ -227,19 +224,6 @@ func ListLogs(filter LogFilter, userId *int, offset, limit int) (logs []*Log, er
 		}
 	}
 	return logs, err
-}
-
-func SearchAllLogs(keyword string) (logs []*Log, err error) {
-	err = LOG_DB.Where("type = ? or content LIKE ?", keyword, keyword+"%").Order("id desc").Limit(config.MaxRecentItems).Find(&logs).Error
-	return logs, err
-}
-
-func SearchUserLogs(userId int, keyword string) ([]*Log, error) {
-	logType, err := strconv.Atoi(keyword)
-	if err != nil || logType == LogTypeUnknown {
-		return nil, nil
-	}
-	return ListLogs(LogFilter{Type: logType}, &userId, 0, config.MaxRecentItems)
 }
 
 func SumLogAmount(filter LogFilter, userId *int) (money.Amount, error) {

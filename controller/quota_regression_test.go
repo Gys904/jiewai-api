@@ -41,21 +41,24 @@ func TestAdminUserBalanceUpdate(t *testing.T) {
 
 	tests := []struct {
 		name        string
-		balanceJSON string
+		fields      string
 		trigger     string
 		self        bool
 		wantFailure bool
 		wantBalance money.Amount
 	}{
-		{name: "explicit zero", balanceJSON: `,"balance":"0"`, wantBalance: 0},
-		{name: "explicit positive", balanceJSON: `,"balance":"9"`, wantBalance: 900_000_000},
-		{name: "explicit negative", balanceJSON: `,"balance":"-0.01"`, wantBalance: -1_000_000},
-		{name: "same value", balanceJSON: `,"balance":"6"`, wantBalance: originalBalance},
+		{name: "explicit zero", fields: `,"balance":"0"`, wantBalance: 0},
+		{name: "explicit positive", fields: `,"balance":"9"`, wantBalance: 900_000_000},
+		{name: "explicit negative", fields: `,"balance":"-0.01"`, wantBalance: -1_000_000},
+		{name: "same value", fields: `,"balance":"6"`, wantBalance: originalBalance},
 		{name: "omitted balance", trigger: rejectBalanceWrite, wantBalance: originalBalance},
-		{name: "null balance is not a decimal string", balanceJSON: `,"balance":null`, trigger: rejectBalanceWrite, wantFailure: true, wantBalance: originalBalance},
-		{name: "database adjusts balance", balanceJSON: `,"balance":"5"`, trigger: normalizeBalance, wantBalance: 800_000_000},
-		{name: "balance write fails", balanceJSON: `,"balance":"0"`, trigger: rejectBalanceWrite, wantFailure: true, wantBalance: originalBalance},
-		{name: "self update ignores balance", balanceJSON: `,"balance":"9"`, trigger: rejectBalanceWrite, self: true, wantBalance: originalBalance},
+		{name: "unknown balance field", fields: `,"quota":9`, trigger: rejectBalanceWrite, wantFailure: true, wantBalance: originalBalance},
+		{name: "too-short admin password", fields: `,"password":"short"`, wantFailure: true, wantBalance: originalBalance},
+		{name: "too-short personal password", fields: `,"password":"short"`, self: true, wantFailure: true, wantBalance: originalBalance},
+		{name: "null balance is not a decimal string", fields: `,"balance":null`, trigger: rejectBalanceWrite, wantFailure: true, wantBalance: originalBalance},
+		{name: "database adjusts balance", fields: `,"balance":"5"`, trigger: normalizeBalance, wantBalance: 800_000_000},
+		{name: "balance write fails", fields: `,"balance":"0"`, trigger: rejectBalanceWrite, wantFailure: true, wantBalance: originalBalance},
+		{name: "self update ignores balance", fields: `,"balance":"9"`, trigger: rejectBalanceWrite, self: true, wantBalance: originalBalance},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -75,13 +78,13 @@ func TestAdminUserBalanceUpdate(t *testing.T) {
 
 			caller := model.User{Id: user.Id + 1, Role: model.RoleAdminUser}
 			handler := UpdateUser
-			target := "/api/user/"
+			target := "/api/admin/user/"
 			if tt.self {
 				caller = user
 				handler = UpdateSelf
 				target = "/api/user/self"
 			}
-			body := fmt.Sprintf(`{"id":%d,"display_name":"Changed","status":%d,"spent_amount":"13"%s}`, user.Id, model.UserStatusDisabled, tt.balanceJSON)
+			body := fmt.Sprintf(`{"id":%d,"display_name":"Changed","status":%d,"spent_amount":"13"%s}`, user.Id, model.UserStatusDisabled, tt.fields)
 			response := callMoneyTestHandler[moneyTestResponse](t, handler, httptest.NewRequest(http.MethodPut, target, strings.NewReader(body)), caller)
 			if response.Success != !tt.wantFailure {
 				t.Fatalf("success = %t, want %t (message: %s)", response.Success, !tt.wantFailure, response.Message)
@@ -95,7 +98,7 @@ func TestAdminUserBalanceUpdate(t *testing.T) {
 				t.Errorf("persisted balance/spent = %s/%s, want %s/%s", saved.Balance, saved.SpentAmount, tt.wantBalance, user.SpentAmount)
 			}
 			if saved.Password != user.Password {
-				t.Error("omitted password changed")
+				t.Error("password changed without a valid replacement")
 			}
 			wantName := "Changed"
 			if tt.wantFailure {
@@ -160,13 +163,12 @@ func TestLogStatAmountScopes(t *testing.T) {
 		target     string
 		wantAmount string
 	}{
-		{"self total follows user ID across rename", GetLogsSelfStat, "/api/log/self/stat?type=1&username=current", "0.12"},
-		{"self filters", GetLogsSelfStat, "/api/log/self/stat?start_timestamp=200&end_timestamp=200&model_name=model&token_name=token&channel=2", "0.07"},
-		{"self empty total", GetLogsSelfStat, "/api/log/self/stat?model_name=missing", "0"},
-		{"admin exact username and channel", GetLogsStat, "/api/log/stat?type=1&username=current&channel=1", "0.11"},
-		{"admin without username", GetLogsStat, "/api/log/stat?channel=1", "0.16"},
-		{"admin test type still counts consumption", GetLogsStat, "/api/log/stat?type=5", "0.23"},
-		{"self test type still counts consumption", GetLogsSelfStat, "/api/log/self/stat?type=5", "0.12"},
+		{"self total follows user ID across rename and ignores admin filters", GetLogsSelfStat, "/api/log/self/stat?category=call&username=current&channel=1", "0.12"},
+		{"self filters", GetLogsSelfStat, "/api/log/self/stat?category=call&start_timestamp=200&end_timestamp=200&model_name=model&token_name=token", "0.07"},
+		{"self empty total", GetLogsSelfStat, "/api/log/self/stat?category=call&model_name=missing", "0"},
+		{"admin exact username and channel", GetLogsStat, "/api/admin/log/stat?category=call&username=current&channel=1", "0.11"},
+		{"admin without username", GetLogsStat, "/api/admin/log/stat?category=call&channel=1", "0.16"},
+		{"self failure filter still counts consumption", GetLogsSelfStat, "/api/log/self/stat?category=call&type=6", "0.12"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -203,19 +205,17 @@ func TestLogListQuotaCategory(t *testing.T) {
 		target  string
 		want    []string
 	}{
-		{"admin first quota page", GetAllLogs, "/api/log/?category=quota&type=0", []string{"other topup", "self system"}},
-		{"admin second quota page", GetAllLogs, "/api/log/?category=quota&type=0&p=1", []string{"self manage", "self topup"}},
+		{"admin first quota page", GetAllLogs, "/api/admin/log/?category=quota&type=0", []string{"other topup", "self system"}},
+		{"admin second quota page", GetAllLogs, "/api/admin/log/?category=quota&type=0&p=1", []string{"self manage", "self topup"}},
 		{"self first quota page", GetUserLogs, "/api/log/self?category=quota&type=0", []string{"self system", "self manage"}},
 		{"self second quota page", GetUserLogs, "/api/log/self?category=quota&type=0&p=1", []string{"self topup"}},
-		{"admin topup filter", GetAllLogs, "/api/log/?category=quota&type=1", []string{"other topup", "self topup"}},
+		{"admin topup filter", GetAllLogs, "/api/admin/log/?category=quota&type=1", []string{"other topup", "self topup"}},
 		{"self manage filter", GetUserLogs, "/api/log/self?category=quota&type=3", []string{"self manage"}},
 		{"self system filter", GetUserLogs, "/api/log/self?category=quota&type=4", []string{"self system"}},
-		{"admin date and other filters", GetAllLogs, "/api/log/?category=quota&type=0&username=current&model_name=model&token_name=token&start_timestamp=200&end_timestamp=200&channel=1", []string{"other topup"}},
+		{"admin date and other filters", GetAllLogs, "/api/admin/log/?category=quota&type=0&username=current&model_name=model&token_name=token&start_timestamp=200&end_timestamp=200&channel=1", []string{"other topup"}},
 		{"self date and other filters", GetUserLogs, "/api/log/self?category=quota&type=0&model_name=model&token_name=token&start_timestamp=200&end_timestamp=200", []string{"self manage"}},
-		{"admin legacy all types", GetAllLogs, "/api/log/?type=0", []string{"test", "consume"}},
-		{"self legacy all types", GetUserLogs, "/api/log/self?type=0", []string{"test", "consume"}},
-		{"admin channel test filter", GetAllLogs, "/api/log/?type=5", []string{"test"}},
-		{"self usage filter", GetUserLogs, "/api/log/self?type=2", []string{"consume"}},
+		{"admin channel test filter", GetAllLogs, "/api/admin/log/?category=channel", []string{"test"}},
+		{"self usage filter", GetUserLogs, "/api/log/self?category=call&type=2", []string{"consume"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -240,10 +240,11 @@ func TestLogListRejectsInvalidCategory(t *testing.T) {
 		target  string
 		handler gin.HandlerFunc
 	}{
-		{"/api/log/", GetAllLogs},
+		{"/api/admin/log/", GetAllLogs},
 		{"/api/log/self", GetUserLogs},
 	}
 	queries := []string{
+		"type=0",
 		"category=quota&type=2",
 		"category=quota&type=5",
 		"category=quota&type=6",
@@ -460,7 +461,7 @@ func TestResponsesRoutingAndSettlement(t *testing.T) {
 		t.Fatal(err)
 	}
 	priority := int64(10)
-	base, instructions := "https://responses.relay.test/v1", "channel instructions"
+	base, instructions := "https://responses.relay.test/v1", "model instructions"
 	mapping := `{"gpt-4o":"gpt-4o-mini"}`
 	incompatible := model.Channel{Type: channeltype.Anthropic, Name: "higher priority", Group: user.Group,
 		Models: modelName, ModelMapping: &mapping, Priority: &priority}
@@ -468,7 +469,8 @@ func TestResponsesRoutingAndSettlement(t *testing.T) {
 		t.Fatal(err)
 	}
 	channel := model.Channel{Type: channeltype.OpenAI, Name: "Responses", Group: user.Group, Models: modelName,
-		BaseURL: &base, ModelMapping: &mapping, SystemPrompt: &instructions, Key: "fixtureupstream"}
+		BaseURL: &base, ModelMapping: &mapping, Key: "fixtureupstream",
+		ModelSettingsJSON: fmt.Sprintf(`{%q:{"system_prompt":%q}}`, modelName, instructions)}
 	if err := channel.Insert(); err != nil {
 		t.Fatal(err)
 	}
@@ -485,7 +487,7 @@ func TestResponsesRoutingAndSettlement(t *testing.T) {
 		if req.URL.String() != base+"/responses" || req.Header.Get("Authorization") != "Bearer fixtureupstream" {
 			t.Errorf("unexpected upstream URL or authorization: %s", req.URL)
 		}
-		for field, want := range map[string]string{"model": `"gpt-4o-mini"`, "instructions": `"channel instructions"`, "store": `false`, "input": `"hello"`, "tool_choice": `"auto"`} {
+		for field, want := range map[string]string{"model": `"gpt-4o-mini"`, "instructions": fmt.Sprintf("%q", instructions), "store": `false`, "input": `"hello"`, "tool_choice": `"auto"`} {
 			if got := string(body[field]); got != want {
 				t.Errorf("upstream field %s = %s, want %s", field, got, want)
 			}
@@ -606,7 +608,7 @@ func TestResponsesRoutingAndSettlement(t *testing.T) {
 	}
 }
 
-func TestModelPricesPreserveLegacyExplicitRates(t *testing.T) {
+func TestModelPricesPreserveExplicitRates(t *testing.T) {
 	db, _ := setupMoneyTestDBs(t)
 	if err := db.AutoMigrate(&model.Channel{}); err != nil {
 		t.Fatal(err)
@@ -615,7 +617,7 @@ func TestModelPricesPreserveLegacyExplicitRates(t *testing.T) {
 
 	mapping := `{"text-alias":"gpt-4o-mini","second-alias":"gpt-4o-mini","unused-alias":"unused-model"}`
 	channels := []model.Channel{
-		{Type: channeltype.OpenAI, Models: "text-alias,second-alias,legacy-fixed,dall-e-3,tts-1", ModelMapping: &mapping},
+		{Type: channeltype.OpenAI, Models: "text-alias,second-alias,fixed-price,dall-e-3,tts-1", ModelMapping: &mapping},
 		{Type: channeltype.Anthropic, Models: "text-alias", ModelMapping: &mapping},
 		{Type: channeltype.DeepL, Models: "deepl-en"},
 		{Type: channeltype.OpenAI, Models: "disabled-model", Status: model.ChannelStatusManuallyDisabled},
@@ -623,27 +625,13 @@ func TestModelPricesPreserveLegacyExplicitRates(t *testing.T) {
 	if err := db.Create(&channels).Error; err != nil {
 		t.Fatal(err)
 	}
-	const oldText = `{"input_price":0.25,"output_price":0.75,"cache":{"read_price":0},"fast":{"input_price":1}}`
-	const oldFixed = `{"input_price":2,"output_price":8,"request_price":0.00006}`
-	legacyPrices := fmt.Sprintf(`{"%d:gpt-4o-mini":%s,"%d:legacy-fixed":%s}`, channeltype.OpenAI, oldText, channeltype.OpenAI, oldFixed)
-	obsoleteRates := fmt.Sprintf(`{"gpt-4o-mini(%d)":9,"gpt-4o-mini(%d)":9}`, channeltype.OpenAI, channeltype.Anthropic)
-	options := []model.Option{
-		{Key: "ModelTokenPrices", Value: legacyPrices},
-		{Key: "ModelRatio", Value: obsoleteRates},
-		{Key: "CompletionRatio", Value: obsoleteRates},
-	}
-	if err := db.Create(&options).Error; err != nil {
+	const textRates = `{"input_price":0.25,"output_price":0.75,"cache":{"read_price":0},"fast":{"input_price":1}}`
+	const fixedRates = `{"input_price":2,"output_price":8,"request_price":0.00006}`
+	prices := fmt.Sprintf(`{"%d:gpt-4o-mini":%s,"%d:fixed-price":%s}`, channeltype.OpenAI, textRates, channeltype.OpenAI, fixedRates)
+	if err := db.Create(&model.Option{Key: "ModelPrices", Value: prices}).Error; err != nil {
 		t.Fatal(err)
 	}
 	model.InitOptionMap()
-	for _, key := range []string{"ModelRatio", "CompletionRatio"} {
-		if _, ok := config.OptionMap[key]; ok {
-			t.Errorf("obsolete option %q was loaded", key)
-		}
-		if err := model.UpdateOption(key, `{}`); err == nil {
-			t.Errorf("obsolete option %q was accepted", key)
-		}
-	}
 
 	response := callMoneyTestHandler[struct {
 		Success bool              `json:"success"`
@@ -652,14 +640,14 @@ func TestModelPricesPreserveLegacyExplicitRates(t *testing.T) {
 	if !response.Success || len(response.Data) != 6 {
 		t.Fatalf("unexpected enabled price catalog: %q", response.Data)
 	}
-	legacyVersion := fmt.Sprintf("%x", sha256.Sum256([]byte(oldText)))
-	fixedVersion := fmt.Sprintf("%x", sha256.Sum256([]byte(oldFixed)))
+	textVersion := fmt.Sprintf("%x", sha256.Sum256([]byte(textRates)))
+	fixedVersion := fmt.Sprintf("%x", sha256.Sum256([]byte(fixedRates)))
 	type modelKey struct {
 		name        string
 		channelType int
 	}
-	legacyTextKey := modelKey{"gpt-4o-mini", channeltype.OpenAI}
-	legacyFixedKey := modelKey{"legacy-fixed", channeltype.OpenAI}
+	textKey := modelKey{"gpt-4o-mini", channeltype.OpenAI}
+	fixedKey := modelKey{"fixed-price", channeltype.OpenAI}
 	unpriced := map[modelKey]string{
 		{"gpt-4o-mini", channeltype.Anthropic}: "",
 		{"dall-e-3", channeltype.OpenAI}:       "image",
@@ -678,14 +666,14 @@ func TestModelPricesPreserveLegacyExplicitRates(t *testing.T) {
 		}
 		seen[key] = true
 		switch key {
-		case legacyTextKey:
-			if row.Version != legacyVersion || row.ModelPriceRates.Version() != legacyVersion ||
+		case textKey:
+			if row.Version != textVersion || row.ModelPriceRates.Version() != textVersion ||
 				row.CacheType != channeltype.CachePricingOpenAI || !row.SupportsRequestPrice || !row.SupportsFastPrice {
-				t.Errorf("legacy text price changed: %s", raw)
+				t.Errorf("stored text price changed: %s", raw)
 			}
-		case legacyFixedKey:
+		case fixedKey:
 			if row.Version != fixedVersion || row.ModelPriceRates.Version() != fixedVersion || row.RequestPrice == nil || *row.RequestPrice != 0.00006 {
-				t.Errorf("legacy fixed price changed: %s", raw)
+				t.Errorf("stored fixed price changed: %s", raw)
 			}
 		default:
 			wantHint, ok := unpriced[key]
@@ -713,27 +701,26 @@ func TestModelPricesPreserveLegacyExplicitRates(t *testing.T) {
 		body := fmt.Sprintf(`{"model_name":"gpt-4o-mini","channel_type":%d,"expected_version":%q,%s}`, channeltype.OpenAI, version, prices)
 		return putMoneyTestPrice(t, body, wantStatus)
 	}
-	merged := put(legacyVersion, `"image_price":0`, http.StatusOK)
-	if merged.Version == legacyVersion || merged.ImagePrice == nil || *merged.ImagePrice != 0 {
+	merged := put(textVersion, `"image_price":0`, http.StatusOK)
+	if merged.Version == textVersion || merged.ImagePrice == nil || *merged.ImagePrice != 0 {
 		t.Fatalf("first save did not preserve the explicit zero image rate: %+v", merged)
 	}
-	if got := (model.ModelPriceRates{TokenPrices: merged.TokenPrices}).Version(); got != legacyVersion {
+	if got := (model.ModelPriceRates{TokenPrices: merged.TokenPrices}).Version(); got != textVersion {
 		t.Errorf("image save changed the existing text rates: %+v", merged.TokenPrices)
 	}
-	// The first save used the legacy version displayed by GET. A second editor with
-	// that version must reload before changing any rate on the same row.
-	put(legacyVersion, `"image_price":1`, http.StatusConflict)
+	// A second editor with the original version must reload before saving.
+	put(textVersion, `"image_price":1`, http.StatusConflict)
 	updated := put(merged.Version, `"input_price":0,"output_price":4`, http.StatusOK)
 	model.InitOptionMap()
 	if rates, ok := model.GetModelPriceRates("gpt-4o-mini", channeltype.OpenAI); !ok || rates.Version() != updated.Version ||
 		rates.InputPrice == nil || *rates.InputPrice != 0 || rates.OutputPrice == nil || *rates.OutputPrice != 4 || rates.ImagePrice == nil || *rates.ImagePrice != 0 {
 		t.Errorf("text save lost the explicit image rate or failed to persist: %+v", rates)
 	}
-	if rates, ok := model.GetModelPriceRates("legacy-fixed", channeltype.OpenAI); !ok || rates.Version() != fixedVersion {
-		t.Errorf("first save lost the unrelated legacy row: %+v", rates)
+	if rates, ok := model.GetModelPriceRates("fixed-price", channeltype.OpenAI); !ok || rates.Version() != fixedVersion {
+		t.Errorf("first save lost the unrelated fixed price: %+v", rates)
 	}
 	if _, ok := model.GetModelPriceRates("gpt-4o-mini", channeltype.Anthropic); ok {
-		t.Error("an old ratio configured a price on another channel type")
+		t.Error("saving a price unexpectedly configured another channel type")
 	}
 }
 
@@ -868,7 +855,7 @@ func TestTextCacheAndRequestPricing(t *testing.T) {
 		{name: "fixed fee refunded after interrupted stream", path: chat, body: `data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}` + "\n\n", channelType: channeltype.OpenAI, stream: true, hold: flatCharge, fail: true},
 		{name: "fixed zero remains free", path: chat, body: "{" + chatChoice + "}", channelType: channeltype.OpenAI, prices: `,"request_price":0`, note: "计费次数 1"},
 		{
-			name: "Fast filtered by channel cannot be charged", path: responses, body: responseFast,
+			name: "Fast disabled on the model cannot be charged", path: responses, body: responseFast,
 			channelType: channeltype.OpenAI, prices: fastTokenPrices, requestTier: "fast", want: 21_000,
 			note: "出站档位 标准，回包档位 Fast，计费档位 标准",
 		},
@@ -935,8 +922,8 @@ func TestTextCacheAndRequestPricing(t *testing.T) {
 				save(t, tc.channelType, tc.prices, http.StatusOK)
 			}
 			if tc.requestTier != "" {
-				cfg := fmt.Sprintf(`{"allow_fast":%t}`, tc.allowFast)
-				if err := db.Model(&model.Channel{}).Where("type = ?", tc.channelType).Update("config", cfg).Error; err != nil {
+				settings := fmt.Sprintf(`{%q:{"allow_fast":%t}}`, models[tc.channelType], tc.allowFast)
+				if err := db.Model(&model.Channel{}).Where("type = ?", tc.channelType).Update("model_settings", settings).Error; err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -1427,7 +1414,7 @@ func moneyTestAudioBody(t *testing.T, modelName, audio string) (body, contentTyp
 	return data.String(), writer.FormDataContentType()
 }
 
-const moneyTestPricesPath = "/api/option/model_prices"
+const moneyTestPricesPath = "/api/admin/option/model_prices"
 
 func putMoneyTestPrice(t *testing.T, body string, wantStatus int) model.ModelPrice {
 	t.Helper()

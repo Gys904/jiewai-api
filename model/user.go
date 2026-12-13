@@ -10,7 +10,6 @@ import (
 	"jiewai-api/common"
 	"jiewai-api/common/blacklist"
 	"jiewai-api/common/config"
-	"jiewai-api/common/helper"
 	"jiewai-api/common/logger"
 	"jiewai-api/common/money"
 	"jiewai-api/common/random"
@@ -39,12 +38,9 @@ type User struct {
 	Role             int          `json:"role" gorm:"type:int;default:1"`   // admin, util
 	Status           int          `json:"status" gorm:"type:int;default:1"` // enabled, disabled
 	Email            string       `json:"email" gorm:"index" validate:"max=50"`
-	GitHubId         string       `json:"github_id" gorm:"column:github_id;index"`
-	WeChatId         string       `json:"wechat_id" gorm:"column:wechat_id;index"`
-	LarkId           string       `json:"lark_id" gorm:"column:lark_id;index"`
-	OidcId           string       `json:"oidc_id" gorm:"column:oidc_id;index"`
-	VerificationCode string       `json:"verification_code" gorm:"-:all"`                                    // this field is only for Email verification, don't save it to database!
-	AccessToken      string       `json:"access_token" gorm:"type:char(32);column:access_token;uniqueIndex"` // this token is for system management
+	GitHubId         *string      `json:"-" gorm:"column:github_id;type:varchar(20);uniqueIndex:ux_users_github_id"`
+	GoogleId         *string      `json:"-" gorm:"column:google_id;type:varchar(64);uniqueIndex:ux_users_google_id"`
+	VerificationCode string       `json:"verification_code" gorm:"-:all"` // this field is only for Email verification, don't save it to database!
 	Balance          money.Amount `json:"balance" gorm:"type:bigint;not null;default:0"`
 	SpentAmount      money.Amount `json:"spent_amount" gorm:"type:bigint;not null;default:0"`
 	RequestCount     int          `json:"request_count" gorm:"type:int;default:0;"` // request number
@@ -95,7 +91,7 @@ func GetUserById(id int, selectAll bool) (*User, error) {
 	if selectAll {
 		err = DB.First(&user, "id = ?", id).Error
 	} else {
-		err = DB.Omit("password", "access_token").First(&user, "id = ?", id).Error
+		err = DB.Omit("password").First(&user, "id = ?", id).Error
 	}
 	return &user, err
 }
@@ -118,6 +114,11 @@ func DeleteUserById(id int) (err error) {
 }
 
 func (user *User) Insert(ctx context.Context, inviterId int) error {
+	oauthSignup := user.GitHubId != nil || user.GoogleId != nil
+	if (user.GitHubId != nil && !validOAuthIdentity(*user.GitHubId, maxGitHubIdentityLength)) ||
+		(user.GoogleId != nil && !validOAuthIdentity(*user.GoogleId, maxGoogleIdentityLength)) {
+		return errOAuthIdentityInvalid
+	}
 	var err error
 	if user.Password != "" {
 		user.Password, err = common.Password2Hash(user.Password)
@@ -129,9 +130,12 @@ func (user *User) Insert(ctx context.Context, inviterId int) error {
 	user.Balance = signupBonus
 	user.SpentAmount = 0
 	user.RequestCount = 0
-	user.AccessToken = random.GetUUID()
 	user.AffCode = random.GetRandomString(4)
-	err = DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	db := DB.WithContext(ctx)
+	if oauthSignup {
+		db = oauthUserDB(ctx)
+	}
+	err = db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(user).Error; err != nil {
 			return err
 		}
@@ -143,6 +147,12 @@ func (user *User) Insert(ctx context.Context, inviterId int) error {
 		return err
 	})
 	if err != nil {
+		if oauthSignup {
+			if errors.Is(err, gorm.ErrDuplicatedKey) {
+				return gorm.ErrDuplicatedKey
+			}
+			return errOAuthUserCreate
+		}
 		return err
 	}
 	if signupBonus > 0 {
@@ -182,20 +192,6 @@ func (user *User) Insert(ctx context.Context, inviterId int) error {
 			}
 		}
 	}
-	// create default token
-	cleanToken := Token{
-		UserId:         user.Id,
-		Name:           "default",
-		Key:            random.GenerateKey(),
-		CreatedTime:    helper.GetTimestamp(),
-		AccessedTime:   helper.GetTimestamp(),
-		ExpiredTime:    -1,
-		UnlimitedQuota: true,
-	}
-	if err := cleanToken.Insert(); err != nil {
-		// do not block
-		logger.SysError(fmt.Sprintf("create default token for user %d failed: %s", user.Id, err.Error()))
-	}
 	return nil
 }
 
@@ -211,8 +207,8 @@ func (user *User) Update(updatePassword bool) error {
 }
 
 func (user *User) updateProfile(db *gorm.DB) error {
-	// A profile snapshot may predate a revocation or a wallet transaction.
-	return db.Model(user).Omit("access_token", "balance", "spent_amount", "request_count").Updates(user).Error
+	// A profile snapshot may predate a wallet transaction or an OAuth binding change.
+	return db.Model(user).Omit("balance", "spent_amount", "request_count", "github_id", "google_id").Updates(user).Error
 }
 
 // UpdateAsAdmin sets the balance only when supplied and returns the committed balances for auditing.
@@ -343,38 +339,6 @@ func (user *User) FillUserByEmail() error {
 	return nil
 }
 
-func (user *User) FillUserByGitHubId() error {
-	if user.GitHubId == "" {
-		return errors.New("GitHub id 为空！")
-	}
-	DB.Where(User{GitHubId: user.GitHubId}).First(user)
-	return nil
-}
-
-func (user *User) FillUserByLarkId() error {
-	if user.LarkId == "" {
-		return errors.New("lark id 为空！")
-	}
-	DB.Where(User{LarkId: user.LarkId}).First(user)
-	return nil
-}
-
-func (user *User) FillUserByOidcId() error {
-	if user.OidcId == "" {
-		return errors.New("oidc id 为空！")
-	}
-	DB.Where(User{OidcId: user.OidcId}).First(user)
-	return nil
-}
-
-func (user *User) FillUserByWeChatId() error {
-	if user.WeChatId == "" {
-		return errors.New("WeChat id 为空！")
-	}
-	DB.Where(User{WeChatId: user.WeChatId}).First(user)
-	return nil
-}
-
 func (user *User) FillUserByUsername() error {
 	if user.Username == "" {
 		return errors.New("username 为空！")
@@ -385,22 +349,6 @@ func (user *User) FillUserByUsername() error {
 
 func IsEmailAlreadyTaken(email string) bool {
 	return DB.Where("email = ?", email).Find(&User{}).RowsAffected == 1
-}
-
-func IsWeChatIdAlreadyTaken(wechatId string) bool {
-	return DB.Where("wechat_id = ?", wechatId).Find(&User{}).RowsAffected == 1
-}
-
-func IsGitHubIdAlreadyTaken(githubId string) bool {
-	return DB.Where("github_id = ?", githubId).Find(&User{}).RowsAffected == 1
-}
-
-func IsLarkIdAlreadyTaken(githubId string) bool {
-	return DB.Where("lark_id = ?", githubId).Find(&User{}).RowsAffected == 1
-}
-
-func IsOidcIdAlreadyTaken(oidcId string) bool {
-	return DB.Where("oidc_id = ?", oidcId).Find(&User{}).RowsAffected == 1
 }
 
 func IsUsernameAlreadyTaken(username string) bool {

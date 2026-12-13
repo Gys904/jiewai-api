@@ -94,15 +94,6 @@ func updateAutomaticChannelStatus(channelId int, status int) bool {
 	return changed
 }
 
-// DisableChannel handles the background balance check.
-func DisableChannel(channelId int, channelName string, reason string) {
-	code, summary := "automatic_disable", "触发渠道自动禁用策略"
-	if reason == "余额不足" {
-		code, summary = "insufficient_balance", reason
-	}
-	disableChannel(context.Background(), channelId, channelName, code, summary, 0)
-}
-
 func DisableChannelWithContext(ctx context.Context, channelId int, channelName string, upstream *relaymodel.Error, status int) {
 	code, reason := DescribeUpstreamError(upstream, status)
 	disableChannel(ctx, channelId, channelName, code, reason, status)

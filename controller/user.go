@@ -73,6 +73,7 @@ func SetupLogin(user *model.User, c *gin.Context) {
 	session.Set("username", user.Username)
 	session.Set("role", user.Role)
 	session.Set("status", user.Status)
+	session.Set("login_id", random.GetUUID())
 	err := session.Save()
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
@@ -144,7 +145,8 @@ func Register(c *gin.Context) {
 		})
 		return
 	}
-	if config.EmailVerificationEnabled {
+	verifyEmail, _ := config.EmailOptions()
+	if verifyEmail {
 		if user.Email == "" || user.VerificationCode == "" {
 			c.JSON(http.StatusOK, gin.H{
 				"success": false,
@@ -168,7 +170,7 @@ func Register(c *gin.Context) {
 		DisplayName: user.Username,
 		InviterId:   inviterId,
 	}
-	if config.EmailVerificationEnabled {
+	if verifyEmail {
 		cleanUser.Email = user.Email
 	}
 	if err := cleanUser.Insert(ctx, inviterId); err != nil {
@@ -229,6 +231,16 @@ func SearchUsers(c *gin.Context) {
 	return
 }
 
+type userDetail struct {
+	*model.User
+	GitHubBound bool `json:"github_bound"`
+	GoogleBound bool `json:"google_bound"`
+}
+
+func newUserDetail(user *model.User) userDetail {
+	return userDetail{User: user, GitHubBound: user.GitHubId != nil, GoogleBound: user.GoogleId != nil}
+}
+
 func GetUser(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
@@ -257,7 +269,7 @@ func GetUser(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    user,
+		"data":    newUserDetail(user),
 	})
 	return
 }
@@ -283,16 +295,6 @@ func GetUserDashboard(c *gin.Context) {
 		"data":    dashboards,
 	})
 	return
-}
-
-func GenerateAccessToken(c *gin.Context) {
-	c.Header("Cache-Control", "no-store")
-	token, err := model.RotateLegacySystemToken(c.GetInt(ctxkey.Id))
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{"success": false, "message": "无法生成系统访问令牌，请重试。"})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": token})
 }
 
 func ListSystemTokens(c *gin.Context) {
@@ -368,9 +370,22 @@ func GetSelf(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    user,
+		"data":    newUserDetail(user),
 	})
 	return
+}
+
+func decodeWriteJSON(r *http.Request, dst any) error {
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(dst)
+}
+
+func validateUserUpdate(user *model.User) error {
+	if user.Password == "" {
+		return common.Validate.StructExcept(user, "Password")
+	}
+	return common.Validate.Struct(user)
 }
 
 // optionalAmount distinguishes an omitted field from an explicit "0". If
@@ -392,11 +407,9 @@ func UpdateUser(c *gin.Context) {
 	ctx := c.Request.Context()
 	var request struct {
 		model.User
-		Balance   optionalAmount  `json:"balance"`
-		Quota     json.RawMessage `json:"quota"`
-		UsedQuota json.RawMessage `json:"used_quota"`
+		Balance optionalAmount `json:"balance"`
 	}
-	if err := json.NewDecoder(c.Request.Body).Decode(&request); err != nil || request.Id <= 0 || request.Quota != nil || request.UsedQuota != nil {
+	if err := decodeWriteJSON(c.Request, &request); err != nil || request.Id <= 0 {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": i18n.Translate(c, "invalid_parameter"),
@@ -404,10 +417,7 @@ func UpdateUser(c *gin.Context) {
 		return
 	}
 	updatedUser := request.User
-	if updatedUser.Password == "" {
-		updatedUser.Password = "$I_LOVE_U" // make Validator happy :)
-	}
-	if err := common.Validate.Struct(&updatedUser); err != nil {
+	if err := validateUserUpdate(&updatedUser); err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": i18n.Translate(c, "invalid_input"),
@@ -436,9 +446,6 @@ func UpdateUser(c *gin.Context) {
 			"message": "无权将其他用户权限等级提升到大于等于自己的权限等级",
 		})
 		return
-	}
-	if updatedUser.Password == "$I_LOVE_U" {
-		updatedUser.Password = "" // rollback to what it should be
 	}
 	updatePassword := updatedUser.Password != ""
 	previousBalance, persistedBalance, err := updatedUser.UpdateAsAdmin(updatePassword, request.Balance.value)
@@ -484,10 +491,7 @@ func UpdateSelf(c *gin.Context) {
 		})
 		return
 	}
-	if user.Password == "" {
-		user.Password = "$I_LOVE_U" // make Validator happy :)
-	}
-	if err := common.Validate.Struct(&user); err != nil {
+	if err := validateUserUpdate(&user); err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "输入不合法 " + err.Error(),
@@ -500,10 +504,6 @@ func UpdateSelf(c *gin.Context) {
 		Username:    user.Username,
 		Password:    user.Password,
 		DisplayName: user.DisplayName,
-	}
-	if user.Password == "$I_LOVE_U" {
-		user.Password = "" // rollback to what it should be
-		cleanUser.Password = ""
 	}
 	updatePassword := user.Password != ""
 	if err := cleanUser.Update(updatePassword); err != nil {
@@ -829,16 +829,15 @@ func TopUp(c *gin.Context) {
 }
 
 type adminTopUpRequest struct {
-	UserId int             `json:"user_id"`
-	Amount money.Amount    `json:"amount"`
-	Remark string          `json:"remark"`
-	Quota  json.RawMessage `json:"quota"`
+	UserId int          `json:"user_id"`
+	Amount money.Amount `json:"amount"`
+	Remark string       `json:"remark"`
 }
 
 func AdminTopUp(c *gin.Context) {
 	ctx := c.Request.Context()
 	req := adminTopUpRequest{}
-	if err := c.ShouldBindJSON(&req); err != nil || req.UserId <= 0 || req.Amount <= 0 || req.Quota != nil {
+	if err := decodeWriteJSON(c.Request, &req); err != nil || req.UserId <= 0 || req.Amount <= 0 {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": i18n.Translate(c, "invalid_parameter"),

@@ -177,7 +177,7 @@ function SettingsCard({ card, options, active, onCommit }: {
   onCommit: (key: string, value: string) => void
 }) {
   const { t } = useTranslation()
-  const { status, reload } = useStatus()
+  const { status, error: statusError, reload } = useStatus()
   const [draft, setDraft] = useState<Options>({})
   const [validationError, setValidationError] = useState<{ key: string; message: LocalizedMessage }>()
   const [saveError, setSaveError] = useState<{ message: LocalizedMessage }>()
@@ -203,7 +203,7 @@ function SettingsCard({ card, options, active, onCommit }: {
     draft[key] !== undefined && draft[key] !== (options[key] ?? defaultValue)
   ))
   const fieldsDisabled = pending || Boolean(confirmUpdates)
-  const callbackUrl = card.callbackPath && `${(options.ServerAddress || window.location.origin).replace(/\/+$/, '')}${card.callbackPath}`
+  const callbackUrl = card.callbackStatusKey && !statusError ? status?.[card.callbackStatusKey] : undefined
 
   function save(event: SyntheticEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -297,20 +297,26 @@ function SettingsCard({ card, options, active, onCommit }: {
       </Card.Header>
       <Form className='flex min-w-0 flex-1 flex-col gap-4' validationBehavior='aria' onSubmit={save}>
         <Card.Content className='min-w-0 gap-4'>
-          {callbackUrl && (
+          {card.callbackStatusKey && (
             <div className='flex min-w-0 flex-wrap items-center gap-3 rounded-xl bg-surface-secondary px-3 py-2'>
               <div className='min-w-0 flex-1 basis-48'>
                 <p className='text-xs font-medium text-muted'>{t('回调地址')}</p>
-                <code className='block wrap-anywhere text-sm select-all'>{callbackUrl}</code>
+                {callbackUrl ? <code className='block wrap-anywhere text-sm select-all'>{callbackUrl}</code> : (
+                  <p className='text-sm text-muted'>
+                    {t(statusError ? '无法加载站点配置' : status ? '请先在「站点与内容」中保存有效的外部访问地址。' : '加载中…')}
+                  </p>
+                )}
               </div>
-              <Button size='sm' type='button' variant='outline' aria-label={t('复制{{name}}', { name: t('回调地址') })} onPress={async () => {
-                try {
-                  await navigator.clipboard.writeText(callbackUrl)
-                  toast.success(t('回调地址已复制。'))
-                } catch {
-                  toast.danger(t('无法复制回调地址，请选中地址后手动复制。'))
-                }
-              }}>{t('复制')}</Button>
+              {callbackUrl && (
+                <Button size='sm' type='button' variant='outline' aria-label={t('复制{{name}}', { name: t('回调地址') })} onPress={async () => {
+                  try {
+                    await navigator.clipboard.writeText(callbackUrl)
+                    toast.success(t('回调地址已复制。'))
+                  } catch {
+                    toast.danger(t('无法复制回调地址，请选中地址后手动复制。'))
+                  }
+                }}>{t('复制')}</Button>
+              )}
             </div>
           )}
           <div className={`grid gap-5 ${card.splitGroups ? '@3xl:grid-cols-2' : ''}`}>

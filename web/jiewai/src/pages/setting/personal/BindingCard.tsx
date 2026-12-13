@@ -1,25 +1,26 @@
 import { useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Button, Card, toast } from '@heroui/react'
-import { ExternalLink, GitFork, Mail, MessagesSquare, Workflow, type LucideIcon } from 'lucide-react'
+import { Icon } from '@iconify/react/offline'
+import { ExternalLink, Mail } from 'lucide-react'
+import type { OAuthProvider } from '../../../api/authFlows'
 import { PendingButton } from '../../../components/common/PendingButton'
 import { useStatus } from '../../../contexts/status'
 import type { User } from '../../../types/api'
+import { githubIcon, googleIcon } from '../../auth/login/providerIcons'
 import { startOAuth } from '../../auth/oauth/startOAuth'
 import { errorMessage, type PersonalActions } from './actions'
-import { EmailBindingDialog, WeChatBindingDialog } from './BindingDialogs'
-import { SettingsFeedback } from './SettingsFeedback'
+import { EmailBindingDialog } from './BindingDialogs'
 
 interface BindingCardProps {
   profile: User | null
   actions: PersonalActions
   onEmailBound: (email: string) => void
-  refreshProfile: () => Promise<void>
 }
 
-function BindingRow({ title, icon: Icon, value, reserveAction, children }: {
+function BindingRow({ title, icon, value, reserveAction, children }: {
   title: string
-  icon: LucideIcon
+  icon: ReactNode
   value: string | null | undefined
   reserveAction?: boolean
   children?: ReactNode
@@ -28,7 +29,7 @@ function BindingRow({ title, icon: Icon, value, reserveAction, children }: {
   return (
     <li className='grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-2 py-3 first:pt-0 last:pb-0 @xs:grid-cols-[auto_minmax(0,1fr)_auto]'>
       <span className='grid size-9 place-items-center rounded-xl bg-surface-secondary text-muted'>
-        <Icon aria-hidden className='size-4' />
+        {icon}
       </span>
       <div className='min-w-0'>
         <p className='text-sm font-medium'>{title}</p>
@@ -41,37 +42,33 @@ function BindingRow({ title, icon: Icon, value, reserveAction, children }: {
   )
 }
 
-export function BindingCard({ profile, actions, onEmailBound, refreshProfile }: BindingCardProps) {
+export function BindingCard({ profile, actions, onEmailBound }: BindingCardProps) {
   const { t } = useTranslation()
   const { status, error, reload } = useStatus()
-  const [wechatRefreshFailed, setWeChatRefreshFailed] = useState(false)
   const [reloadingStatus, setReloadingStatus] = useState(false)
-  const useWeChat = Boolean(status?.wechat_login)
-  const useGithub = Boolean(status?.github_oauth && status.github_client_id?.trim())
-  const useLark = Boolean(status?.lark_client_id?.trim())
+  const providers = [
+    {
+      id: 'github', name: 'GitHub', icon: githubIcon,
+      ready: status?.github_oauth === true, bound: profile?.github_bound === true,
+      bind: '绑定 GitHub', change: '更换 GitHub',
+    },
+    {
+      id: 'google', name: 'Google', icon: googleIcon,
+      ready: status?.google_oauth === true, bound: profile?.google_bound === true,
+      bind: '绑定 Google', change: '更换 Google',
+    },
+  ] as const
 
-  function bindOauth(provider: 'github' | 'lark') {
-    if (!profile || !status) return
+  function bindOAuth(provider: OAuthProvider) {
+    if (!profile) return
     void actions.run(provider, async () => {
       try {
-        await startOAuth(provider, status)
+        await startOAuth(provider, 'bind')
       } catch (err) {
         toast.danger(t(errorMessage(err, '无法启动授权，请重试。')))
       }
     })
   }
-
-  async function refreshWeChat() {
-    try {
-      await refreshProfile()
-      setWeChatRefreshFailed(false)
-      toast.success(t('微信绑定成功。'))
-    } catch {
-      setWeChatRefreshFailed(true)
-    }
-  }
-
-  const wechatBound = Boolean(profile?.wechat_id || wechatRefreshFailed)
 
   return (
     <Card className='@container min-w-0 gap-4 rounded-2xl border border-border sm:p-5'>
@@ -80,18 +77,6 @@ export function BindingCard({ profile, actions, onEmailBound, refreshProfile }: 
         <Card.Description>{t('绑定常用邮箱或站点支持的第三方账号。')}</Card.Description>
       </Card.Header>
       <Card.Content className='gap-3 border-t border-separator pt-3'>
-        {wechatRefreshFailed && (
-          <div className='flex flex-col items-start gap-2'>
-            <SettingsFeedback feedback={{ status: 'warning', text: '微信绑定成功。暂时无法读取最新的绑定信息。' }} />
-            <PendingButton
-              size='sm' variant='outline' isPending={actions.pending === 'wechat'}
-              isDisabled={actions.pending !== null && actions.pending !== 'wechat'}
-              onPress={() => void actions.run('wechat', refreshWeChat)}
-            >
-              {t('刷新绑定信息')}
-            </PendingButton>
-          </div>
-        )}
         {error && (
           <div className='flex flex-wrap items-center justify-between gap-2'>
             <p role='status' className='text-sm text-muted'>{t('站点绑定配置加载失败。')}</p>
@@ -108,45 +93,26 @@ export function BindingCard({ profile, actions, onEmailBound, refreshProfile }: 
           </div>
         )}
         <ul className='divide-y divide-separator'>
-          <BindingRow title={t('邮箱')} icon={Mail} value={profile ? profile.email : null} reserveAction>
+          <BindingRow title={t('邮箱')} icon={<Mail aria-hidden className='size-4' />} value={profile ? profile.email : null} reserveAction>
             {profile && <EmailBindingDialog isBound={Boolean(profile.email)} actions={actions} status={status} onBound={onEmailBound} />}
           </BindingRow>
-          {(useWeChat || wechatBound) && (
+          {providers.filter(({ ready, bound }) => ready || bound).map(({ id, name, icon, ready, bound, bind, change }) => (
             <BindingRow
-              title={t('微信')} icon={MessagesSquare} reserveAction={useWeChat}
-              value={wechatRefreshFailed ? t('已绑定') : profile ? profile.wechat_id : null}
+              key={id} title={name} icon={<Icon icon={icon} aria-hidden className='size-4' />}
+              value={!profile ? null : bound ? t('已绑定') : undefined} reserveAction={ready}
             >
-              {useWeChat && profile && <WeChatBindingDialog isBound={wechatBound} actions={actions} qrCode={status?.wechat_qrcode ?? ''} onBound={refreshWeChat} />}
-            </BindingRow>
-          )}
-          {(useGithub || profile?.github_id) && (
-            <BindingRow title='GitHub' icon={GitFork} value={profile ? profile.github_id : null} reserveAction={useGithub}>
-              {useGithub && profile && (
+              {ready && profile && (
                 <PendingButton
-                  size='sm' variant='outline' isPending={actions.pending === 'github'}
-                  isDisabled={actions.pending !== null && actions.pending !== 'github'}
-                  onPress={() => bindOauth('github')}
+                  size='sm' variant='outline' isPending={actions.pending === id}
+                  isDisabled={actions.pending !== null && actions.pending !== id}
+                  onPress={() => bindOAuth(id)}
                 >
-                  {profile.github_id ? t('更换 GitHub') : t('绑定 GitHub')}
+                  {t(bound ? change : bind)}
                   <ExternalLink aria-hidden className='size-3.5' />
                 </PendingButton>
               )}
             </BindingRow>
-          )}
-          {(useLark || profile?.lark_id) && (
-            <BindingRow title={t('飞书')} icon={Workflow} value={profile ? profile.lark_id : null} reserveAction={useLark}>
-              {useLark && profile && (
-                <PendingButton
-                  size='sm' variant='outline' isPending={actions.pending === 'lark'}
-                  isDisabled={actions.pending !== null && actions.pending !== 'lark'}
-                  onPress={() => bindOauth('lark')}
-                >
-                  {profile.lark_id ? t('更换飞书') : t('绑定飞书')}
-                  <ExternalLink aria-hidden className='size-3.5' />
-                </PendingButton>
-              )}
-            </BindingRow>
-          )}
+          ))}
         </ul>
       </Card.Content>
     </Card>

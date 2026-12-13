@@ -88,13 +88,24 @@ var channelSyncLock sync.RWMutex
 var channelCacheLoadMu sync.Mutex
 
 func InitChannelCache() {
+	if err := LoadChannelCache(context.Background()); err != nil {
+		logger.SysError(err.Error())
+	}
+}
+
+// LoadChannelCache builds a routing snapshot with a single read. A failed read
+// leaves the last snapshot in use and lets controlled startup withhold readiness.
+func LoadChannelCache(ctx context.Context) error {
 	channelCacheLoadMu.Lock()
 	defer channelCacheLoadMu.Unlock()
 
 	var channels []*Channel
-	if err := DB.Where("status = ?", ChannelStatusEnabled).Order("COALESCE(priority, 0) DESC").Find(&channels).Error; err != nil {
-		logger.SysError("failed to reload channels: " + err.Error())
-		return
+	if err := credentialDB(DB).WithContext(ctx).Where("status = ?", ChannelStatusEnabled).Order("COALESCE(priority, 0) DESC").Find(&channels).Error; err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("failed to load routing cache: %w", ctx.Err())
+		}
+		// Do not log database errors containing channel credentials.
+		return errors.New("failed to load enabled channels for routing cache")
 	}
 	next := make(map[string]map[string][]*Channel)
 	for _, channel := range channels {
@@ -109,10 +120,14 @@ func InitChannelCache() {
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("failed to load routing cache: %w", err)
+	}
 	channelSyncLock.Lock()
 	group2model2channels = next
 	channelSyncLock.Unlock()
 	logger.SysLog("channels synced from database")
+	return nil
 }
 
 func RefreshChannelRouting(groups ...string) {

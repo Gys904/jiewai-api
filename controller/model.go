@@ -3,7 +3,9 @@ package controller
 import (
 	"fmt"
 	"github.com/gin-gonic/gin"
+	"jiewai-api/common/config"
 	"jiewai-api/common/ctxkey"
+	"jiewai-api/common/logger"
 	"jiewai-api/model"
 	relay "jiewai-api/relay"
 	"jiewai-api/relay/adaptor/openai"
@@ -106,6 +108,9 @@ func init() {
 	}
 	channelId2Models = make(map[int][]string)
 	for i := 1; i < channeltype.Dummy; i++ {
+		if !channeltype.IsValid(i) {
+			continue
+		}
 		adaptor := relay.GetAdaptor(channeltype.ToAPIType(i))
 		meta := &meta.Meta{
 			ChannelType: i,
@@ -113,6 +118,20 @@ func init() {
 		adaptor.Init(meta)
 		channelId2Models[i] = adaptor.GetModelList()
 	}
+}
+
+func GetModelCatalog(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	groups, err := model.ListModelCatalog(c.Request.Context())
+	if err != nil {
+		logger.Error(c.Request.Context(), "failed to load public model catalog")
+		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "message": "无法加载模型广场，请稍后重试。"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true, "message": "",
+		"data": gin.H{"currency": config.DisplayCurrencyLabel(), "groups": groups},
+	})
 }
 
 func DashboardListModels(c *gin.Context) {
@@ -195,31 +214,4 @@ func RetrieveModel(c *gin.Context) {
 		Param:   "model",
 		Code:    "model_not_found",
 	}})
-}
-
-func GetUserAvailableModels(c *gin.Context) {
-	ctx := c.Request.Context()
-	id := c.GetInt(ctxkey.Id)
-	userGroup, err := model.CacheGetUserGroup(id)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
-		return
-	}
-	models, err := model.CacheGetGroupModels(ctx, userGroup)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    models,
-	})
-	return
 }

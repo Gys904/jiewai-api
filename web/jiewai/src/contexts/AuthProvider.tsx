@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import * as authApi from '../api/auth'
+import { loginWithPassword } from '../api/authFlows'
 import { setUnauthorizedHandler } from '../api/client'
 import type { User } from '../types/api'
 import { AuthContext, type AuthContextValue } from './auth'
@@ -58,8 +59,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => { active = false }
   }, [refresh])
 
-  const login = useCallback(async (username: string, password: string) => {
-    const user = await authApi.login(username, password)
+  const login = useCallback<AuthContextValue['login']>(async (username, password, turnstile) => {
+    const user = await loginWithPassword(username, password, turnstile)
     resetSession(user)
     return user
   }, [resetSession])

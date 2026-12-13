@@ -2,7 +2,10 @@ package model
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
+	"reflect"
 	"strings"
 
 	"gorm.io/gorm"
@@ -11,6 +14,7 @@ import (
 	"jiewai-api/common/helper"
 	"jiewai-api/common/logger"
 	"jiewai-api/common/money"
+	"jiewai-api/relay/channeltype"
 )
 
 const (
@@ -18,6 +22,12 @@ const (
 	ChannelStatusEnabled          = 1 // don't use 0, 0 is the default value!
 	ChannelStatusManuallyDisabled = 2 // also don't use 0
 	ChannelStatusAutoDisabled     = 3
+)
+
+var (
+	ErrInvalidChannelType       = errors.New("无效的渠道类型。")
+	ErrInvalidChannelBaseURL    = errors.New("请输入不含用户信息、查询参数或片段的有效 HTTP(S) 上游地址。")
+	ErrChannelTypePriceRequired = errors.New("请先为已启用的上游模型配置目标渠道类型的价格，或停用这些模型后再切换渠道类型。")
 )
 
 type Channel struct {
@@ -31,7 +41,6 @@ type Channel struct {
 	TestTime           int64        `json:"test_time" gorm:"bigint"`
 	ResponseTime       int          `json:"response_time"` // in milliseconds
 	BaseURL            *string      `json:"base_url" gorm:"column:base_url;default:''"`
-	Other              *string      `json:"other"`   // DEPRECATED: please save config to field Config
 	Balance            float64      `json:"balance"` // in USD
 	BalanceUpdatedTime int64        `json:"balance_updated_time" gorm:"bigint"`
 	Models             string       `json:"models"`
@@ -42,7 +51,6 @@ type Channel struct {
 	ModelMapping       *string      `json:"model_mapping" gorm:"type:varchar(1024);default:''"`
 	Priority           *int64       `json:"priority" gorm:"bigint;default:0"`
 	Config             string       `json:"config"`
-	SystemPrompt       *string      `json:"system_prompt" gorm:"type:text"`
 }
 
 type ChannelConfig struct {
@@ -55,7 +63,7 @@ type ChannelConfig struct {
 	Plugin            string `json:"plugin,omitempty"`
 	VertexAIProjectID string `json:"vertex_ai_project_id,omitempty"`
 	VertexAIADC       string `json:"vertex_ai_adc,omitempty"`
-	AllowFast         bool   `json:"allow_fast,omitempty"`
+	AllowFast         bool   `json:"-"` // Set from the selected model at relay time.
 }
 
 func GetAllChannels(startIdx int, num int, scope string) ([]*Channel, error) {
@@ -93,6 +101,18 @@ func BatchInsertChannels(channels []Channel) error {
 		return gorm.ErrEmptySlice
 	}
 	created := append([]Channel(nil), channels...)
+	for i := range created {
+		channel := &created[i]
+		if !channeltype.IsValid(channel.Type) {
+			return ErrInvalidChannelType
+		}
+		if err := channel.validateConfig(); err != nil {
+			return err
+		}
+		if err := channel.prepareBaseURL(channel.Type, ""); err != nil {
+			return err
+		}
+	}
 	groups := make([]string, 0, len(created))
 	if err := DB.Transaction(func(tx *gorm.DB) error {
 		// Bound the number of SQL parameters for a multi-key channel insert.
@@ -157,6 +177,41 @@ func (channel *Channel) GetBaseURL() string {
 	return *channel.BaseURL
 }
 
+// ParseChannelBaseURL resolves the default and validates the HTTP(S) upstream prefix.
+func ParseChannelBaseURL(channelType int, baseURL string) (*url.URL, error) {
+	if !channeltype.IsValid(channelType) {
+		return nil, ErrInvalidChannelType
+	}
+	baseURL = strings.TrimSpace(baseURL)
+	if baseURL == "" {
+		baseURL = channeltype.ChannelBaseURLs[channelType]
+	}
+	base, err := url.Parse(baseURL)
+	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Hostname() == "" ||
+		base.User != nil || base.ForceQuery || base.RawQuery != "" || strings.Contains(baseURL, "#") {
+		return nil, ErrInvalidChannelBaseURL
+	}
+	return base, nil
+}
+
+func (patch *Channel) prepareBaseURL(channelType int, retainedBaseURL string) error {
+	if channelType != channeltype.OpenAICompatible && channelType != channeltype.GeminiOpenAICompatible {
+		return nil
+	}
+	baseURL := retainedBaseURL
+	if patch.BaseURL != nil {
+		baseURL = *patch.BaseURL
+	}
+	if _, err := ParseChannelBaseURL(channelType, baseURL); err != nil {
+		return err
+	}
+	// Store the trimmed prefix used for validation, but leave implicit defaults empty.
+	if trimmed := strings.TrimSpace(baseURL); trimmed != baseURL {
+		patch.BaseURL = &trimmed
+	}
+	return nil
+}
+
 func (channel *Channel) GetModelMapping() map[string]string {
 	if channel.ModelMapping == nil || *channel.ModelMapping == "" || *channel.ModelMapping == "{}" {
 		return nil
@@ -186,34 +241,47 @@ func (channel *Channel) Insert() error {
 	return nil
 }
 
-// Update applies a legacy channel patch. An explicit models value may clear the allowlist.
-func (channel *Channel) Update(models ...*string) error {
-	patch := *channel
-	var explicitModels *string
-	if len(models) > 0 {
-		explicitModels = models[0]
+// Update only patches channel metadata. Model bindings are managed separately.
+func (channel *Channel) Update() error {
+	patch := Channel{
+		Type: channel.Type, Key: channel.Key, Status: channel.Status, Name: channel.Name,
+		Weight: channel.Weight, BaseURL: channel.BaseURL, Group: channel.Group,
+		Priority: channel.Priority, Config: channel.Config,
 	}
-	if explicitModels != nil {
-		patch.Models = *explicitModels
+	if err := patch.validateConfig(); err != nil {
+		return err
 	}
 
 	var previousGroup string
 	var updated Channel
 	if err := channelWriteTransaction(DB, func(tx *gorm.DB) error {
 		var previous Channel
-		if err := lockChannels(tx).Select("id", "group").Take(&previous, "id = ?", patch.Id).Error; err != nil {
+		if err := lockChannels(tx).Select("id", "group", "type", "base_url", "models", "model_mapping").Take(&previous, "id = ?", channel.Id).Error; err != nil {
 			return err
 		}
 		previousGroup = previous.Group
-		if err := tx.Model(&previous).Omit("draft_models", "model_settings", "spent_amount").Updates(&patch).Error; err != nil {
-			return err
+		channelType := patch.Type
+		if channelType == channeltype.Unknown {
+			channelType = previous.Type
 		}
-		if explicitModels != nil && patch.Models == "" {
-			if err := tx.Model(&previous).Update("models", "").Error; err != nil {
+		if !channeltype.IsValid(channelType) {
+			return ErrInvalidChannelType
+		}
+		typeChanged := channelType != previous.Type
+		if typeChanged || patch.BaseURL != nil {
+			if err := patch.prepareBaseURL(channelType, previous.GetBaseURL()); err != nil {
 				return err
 			}
 		}
-		if err := tx.Take(&updated, "id = ?", patch.Id).Error; err != nil {
+		if typeChanged {
+			if err := previous.requireModelPricesForType(tx, channelType); err != nil {
+				return err
+			}
+		}
+		if err := tx.Model(&previous).Updates(&patch).Error; err != nil {
+			return err
+		}
+		if err := tx.Take(&updated, "id = ?", channel.Id).Error; err != nil {
 			return err
 		}
 		return updated.updateAbilities(tx)
@@ -222,6 +290,28 @@ func (channel *Channel) Update(models ...*string) error {
 	}
 	*channel = updated
 	RefreshChannelRouting(previousGroup, updated.Group)
+	return nil
+}
+
+func (channel *Channel) requireModelPricesForType(tx *gorm.DB, channelType int) error {
+	if channelType == channeltype.Proxy {
+		return nil
+	}
+	aliases := splitChannelModels(channel.Models)
+	if len(aliases) == 0 {
+		return nil
+	}
+	prices, err := readConfiguredModelPrices(tx)
+	if err != nil {
+		return err
+	}
+	mapping := channel.GetModelMapping()
+	for _, alias := range aliases {
+		upstream, _ := ResolveMappedModelName(alias, mapping)
+		if _, configured := prices[modelPriceKey(upstream, channelType)]; !configured {
+			return ErrChannelTypePriceRequired
+		}
+	}
 	return nil
 }
 
@@ -258,6 +348,44 @@ func (channel *Channel) Delete() error {
 		return err
 	}
 	RefreshChannelRouting(previous.Group)
+	return nil
+}
+
+// Relay decoding and write validation share the known keys from ChannelConfig.
+var channelConfigKeys = func() []string {
+	typ := reflect.TypeOf(ChannelConfig{})
+	keys := make([]string, 0, typ.NumField())
+	for i := 0; i < typ.NumField(); i++ {
+		name, _, _ := strings.Cut(typ.Field(i).Tag.Get("json"), ",")
+		if name != "" && name != "-" {
+			keys = append(keys, name)
+		}
+	}
+	return keys
+}()
+
+func (channel *Channel) validateConfig() error {
+	if channel.Config == "" {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(channel.Config), &fields); err != nil || fields == nil {
+		return errors.New("渠道配置必须是 JSON 对象。")
+	}
+	for key := range fields {
+		if strings.EqualFold(key, "allow_fast") {
+			return errors.New("请在模型管理中设置 Fast。")
+		}
+		for _, name := range channelConfigKeys {
+			if key != name && strings.EqualFold(key, name) {
+				return fmt.Errorf("渠道配置键必须写为 %q。", name)
+			}
+		}
+	}
+	// Leave the JSON untouched so opaque provider settings are preserved.
+	if _, err := channel.LoadConfig(); err != nil {
+		return errors.New("渠道配置字段无效。")
+	}
 	return nil
 }
 

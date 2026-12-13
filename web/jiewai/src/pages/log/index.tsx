@@ -28,7 +28,7 @@ const LOG_TYPE_CONSUME = 2
 const INITIAL_QUERIES: Record<LogKind, LogQuery> = {
   usage: { type: 0, category: 'call' },
   quota: { type: 0, category: 'quota' },
-  test: { type: 5 },
+  test: { type: 0, category: 'channel' },
 }
 
 type LogColor = 'default' | 'accent' | 'success' | 'warning' | 'danger'
@@ -49,12 +49,6 @@ const OUTCOMES: readonly LogOption<LogOutcome>[] = [
   { value: 'failed', label: '失败', color: 'danger' },
   { value: 'canceled', label: '已取消' },
   { value: 'incomplete', label: '未完成', color: 'warning' },
-]
-
-const QUOTA_TYPES: readonly LogOption<number>[] = [
-  { value: 1, label: '充值', color: 'success' },
-  { value: 3, label: '管理员调整', color: 'warning' },
-  { value: 4, label: '系统赠送' },
 ]
 
 const QUOTA_EVENTS: readonly LogOption<QuotaLogEvent>[] = [
@@ -95,7 +89,6 @@ const BILLING_STATUSES: readonly LogOption<LogBilling['status']>[] = [
 const BILLING_MODES = {
   tokens: '按 Token',
   request: '按次',
-  ratio: '按倍率',
   images: '按图片张数',
   characters: '按字符数',
 } satisfies Record<NonNullable<LogBilling['mode']>, string>
@@ -254,7 +247,7 @@ function optionLabel<Value extends string>(options: readonly LogOption<Value>[],
   return label ? t(label) : value
 }
 
-function optionChip<Value extends string | number>(options: readonly LogOption<Value>[], value: Value, t: TFunction) {
+function optionChip<Value extends string>(options: readonly LogOption<Value>[], value: Value, t: TFunction) {
   const option = options.find((entry) => entry.value === value)
   return <Chip color={option?.color ?? 'default'} size='sm' variant='soft'><Chip.Label>{option ? t(option.label) : t('未知')}</Chip.Label></Chip>
 }
@@ -288,7 +281,7 @@ function formatLogAmount(log: LogEntry, kind: LogKind, unit?: string): string {
   const amount = logAmount(log, kind)
   if (amount == null) return '—'
   const atoms = parseAmount(amount)
-  if (atoms === undefined || (kind === 'quota' && atoms === 0n && !log.event)) return '—'
+  if (atoms === undefined) return '—'
   const value = formatAmount(amount, unit)
   return kind === 'quota' && atoms > 0n ? `+${value}` : value
 }
@@ -311,16 +304,12 @@ function displayedModel(log: LogEntry, isAdmin: boolean) {
 function logSortValue(log: LogEntry, field: Exclude<LogField, 'amount'>, kind: LogKind, isAdmin: boolean) {
   switch (field) {
     case 'model_name': return displayedModel(log, isAdmin)
-    case 'type': return log.event || log.type
+    case 'type': return log.event
     case 'elapsed_time': return logElapsed(log, kind)
     case 'prompt_tokens':
     case 'completion_tokens': return callTokens(log, field)
     default: return log[field]
   }
-}
-
-function testContentFallback(log: LogEntry) {
-  return log.event && log.outcome ? undefined : log.content
 }
 
 function logErrorText(message: string, t: TFunction) {
@@ -334,7 +323,9 @@ function renderLogCell(log: LogEntry, field: LogField, kind: LogKind, unit: stri
       return <RequestReference timestamp={log.created_at} requestId={log.request_id} />
     case 'content': {
       const isStructuredTest = kind === 'test' && (log.event || log.outcome || log.source)
-      const content = kind === 'test' ? (log.error_message ? logErrorText(log.error_message, t) : testContentFallback(log)) : log.content
+      const content = kind === 'test'
+        ? log.error_message && logErrorText(log.error_message, t)
+        : log.content
       return (
         <div className='flex flex-col gap-1'>
           {isStructuredTest && (
@@ -357,12 +348,14 @@ function renderLogCell(log: LogEntry, field: LogField, kind: LogKind, unit: stri
         <Link className='text-accent underline-offset-4 hover:underline' to={`${ADMIN_USER_PATH}/edit/${log.user_id}`}>{log.username}</Link>
       ) : log.username
     case 'type':
-      return log.event ? optionChip(QUOTA_EVENTS, log.event, t) : optionChip(QUOTA_TYPES, log.type, t)
+      return log.event ? optionChip(QUOTA_EVENTS, log.event, t) : '—'
     case 'model_name':
       return (
         <div className='max-w-64 wrap-anywhere whitespace-normal'>
           {displayedModel(log, isAdmin) || '—'}
-          {log.protocol && <p className='text-xs text-muted'>{optionLabel(PROTOCOLS, log.protocol, t)}</p>}
+          {log.source === 'web_chat'
+            ? <p className='text-xs text-muted'>{t('站内聊天')}</p>
+            : log.protocol && <p className='text-xs text-muted'>{optionLabel(PROTOCOLS, log.protocol, t)}</p>}
         </div>
       )
     case 'amount':
@@ -488,8 +481,6 @@ function BillingPriceFields({ prices, t }: { prices: LogBillingPrices; t: TFunct
       {PRICE_FIELDS.map(([field, label]) => <NumberDetailField key={field} label={t(label)} value={prices[field]} format={perMillion} />)}
       <NumberDetailField label={t('按次价格')} value={prices.request_price} format={perRequest} />
       <NumberDetailField label={t('单价')} value={prices.unit_price} format={perUnit} />
-      <NumberDetailField label={t('模型倍率')} value={prices.model_ratio} format={exact} />
-      <NumberDetailField label={t('补全倍率')} value={prices.completion_ratio} format={exact} />
       <NumberDetailField label={t('分组倍率')} value={prices.group_ratio} format={exact} />
       {prices.version && <DetailField label={t('价格版本')} wide><code>{prices.version}</code></DetailField>}
     </>
@@ -500,18 +491,10 @@ function CallBillingDetails({ log, unit, t }: { log: LogEntry; unit?: string; t:
   const billing = log.billing
   if (!billing) {
     if (log.type !== LOG_TYPE_CONSUME) return null
-    // 旧计费日志按模型、分组、补全的顺序记录倍率。
-    const ratios = /^倍率：(-?\d+\.\d{2}) × (-?\d+\.\d{2})(?: × (-?\d+\.\d{2}))?$/.exec(log.content)
     return (
       <DetailSection title={t('计费详情')}>
         <DetailField label={t('本次扣费')} wide>{formatLogAmount(log, 'usage', unit)}</DetailField>
-        {ratios ? (
-          <>
-            <DetailField label={t('模型倍率')}>{ratios[1]}</DetailField>
-            <DetailField label={t('分组倍率')}>{ratios[2]}</DetailField>
-            {ratios[3] !== undefined && <DetailField label={t('补全倍率')}>{ratios[3]}</DetailField>}
-          </>
-        ) : log.content && <DetailField label={t('计费说明')} wide><p className='whitespace-pre-wrap'>{log.content}</p></DetailField>}
+        {log.content && <DetailField label={t('计费说明')} wide><p className='whitespace-pre-wrap'>{log.content}</p></DetailField>}
       </DetailSection>
     )
   }
@@ -579,9 +562,6 @@ function LogDetailDialog({ log, kind, isAdmin, onClose }: { log: LogEntry; kind:
   const { t } = useTranslation()
   const { status } = useStatus()
   const unit = status?.display_currency
-  const responseContent = kind === 'test' ? testContentFallback(log)
-    : kind === 'usage' && log.type !== LOG_TYPE_CONSUME && !log.billing ? log.content : undefined
-  const showResponseContent = responseContent && responseContent !== log.error_message
 
   return (
     <Modal.Backdrop isOpen onOpenChange={(open) => { if (!open) onClose() }}>
@@ -599,6 +579,7 @@ function LogDetailDialog({ log, kind, isAdmin, onClose }: { log: LogEntry; kind:
               )}
               {log.protocol && <DetailField label={t('请求协议')}>{optionLabel(PROTOCOLS, log.protocol, t)}</DetailField>}
               {log.endpoint && <DetailField label={t('请求端点')}><code>{log.endpoint}</code></DetailField>}
+              {log.source === 'web_chat' && <DetailField label={t('请求来源')}>{t('站内聊天')}</DetailField>}
               {kind === 'usage' && log.token_name && <DetailField label={t('令牌名称')}>{log.token_name}</DetailField>}
               {isAdmin && kind !== 'quota' && log.channel > 0 && <DetailField label={t('渠道 ID')}><ChannelLink id={log.channel} /></DetailField>}
               {isAdmin && log.group && <DetailField label={t('分组')}>{log.group}</DetailField>}
@@ -612,7 +593,6 @@ function LogDetailDialog({ log, kind, isAdmin, onClose }: { log: LogEntry; kind:
                   <DetailField label={t('耗时')}><LogDuration elapsed={logElapsed(log, kind)} /></DetailField>
                   {(log.is_stream || log.type === LOG_TYPE_CONSUME) && <DetailField label={t('响应方式')}>{t(log.is_stream ? '流式响应' : '非流式响应')}</DetailField>}
                   {log.system_prompt_reset && <DetailField label={t('系统提示词')} wide><Chip size='sm' color='warning' variant='soft'><Chip.Label>{t('系统提示词已重置')}</Chip.Label></Chip></DetailField>}
-                  {showResponseContent && <DetailField label={t('详细说明')} wide><p className='whitespace-pre-wrap'>{responseContent}</p></DetailField>}
                 </DetailSection>
                 <CallUsageDetails log={log} t={t} />
                 <CallBillingDetails log={log} unit={unit} t={t} />
@@ -634,7 +614,6 @@ function LogDetailDialog({ log, kind, isAdmin, onClose }: { log: LogEntry; kind:
                 {log.source && <DetailField label={t('测试来源')}>{optionLabel(TEST_SOURCES, log.source, t)}</DetailField>}
                 <ResponseFields result={log} t={t} />
                 <DetailField label={t('耗时')}><LogDuration elapsed={logElapsed(log, kind)} /></DetailField>
-                {showResponseContent && <DetailField label={t('详细说明')} wide><p className='whitespace-pre-wrap'>{responseContent}</p></DetailField>}
               </DetailSection>
             )}
             {isAdmin && kind === 'usage' && !!log.attempts?.length && <AttemptTimeline attempts={log.attempts} unit={unit} t={t} />}

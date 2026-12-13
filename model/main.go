@@ -1,10 +1,14 @@
 package model
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,6 +16,7 @@ import (
 	"gorm.io/driver/postgres"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"jiewai-api/common"
 	"jiewai-api/common/config"
@@ -19,7 +24,6 @@ import (
 	"jiewai-api/common/helper"
 	"jiewai-api/common/logger"
 	"jiewai-api/common/money"
-	"jiewai-api/common/random"
 )
 
 var DB *gorm.DB
@@ -31,14 +35,10 @@ func CreateRootAccountIfNeed() error {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		logger.SysLog("no user exists, creating a root user for you: username is root, password is 123456")
+		logger.SysLog("no user exists, creating the initial root account (username: root)")
 		hashedPassword, err := common.Password2Hash("123456")
 		if err != nil {
 			return err
-		}
-		accessToken := random.GetUUID()
-		if config.InitialRootAccessToken != "" {
-			accessToken = config.InitialRootAccessToken
 		}
 		rootUser := User{
 			Username:    "root",
@@ -46,47 +46,53 @@ func CreateRootAccountIfNeed() error {
 			Role:        RoleRootUser,
 			Status:      UserStatusEnabled,
 			DisplayName: "Root User",
-			AccessToken: accessToken,
 			Balance:     money.Amount(1_000_000_000 * money.Scale),
 		}
-		return DB.Transaction(func(tx *gorm.DB) error {
+		return credentialDB(DB).Transaction(func(tx *gorm.DB) error {
+			// The startup caller logs returned errors; database errors may reveal credentials.
 			if err := tx.Create(&rootUser).Error; err != nil {
-				return err
+				return errors.New("could not create the initial root account")
 			}
-			if config.InitialRootToken == "" {
-				return nil
+			// Seed only during initial root creation, so restarting does not restore revoked tokens.
+			if value := config.InitialRootAccessToken; value != "" {
+				logger.SysLog("creating initial root system access token as requested")
+				if _, err := createSystemToken(tx, rootUser.Id, value); err != nil {
+					return errors.New("could not create the system token configured by INITIAL_ROOT_ACCESS_TOKEN")
+				}
 			}
-			logger.SysLog("creating initial root token as requested")
-			token := Token{
-				Id:             1,
-				UserId:         rootUser.Id,
-				Key:            config.InitialRootToken,
-				Status:         TokenStatusEnabled,
-				Name:           "Initial Root Token",
-				CreatedTime:    helper.GetTimestamp(),
-				AccessedTime:   helper.GetTimestamp(),
-				ExpiredTime:    -1,
-				UnlimitedQuota: true,
+			if value := config.InitialRootToken; value != "" {
+				logger.SysLog("creating initial root relay token as requested")
+				now := helper.GetTimestamp()
+				token := Token{
+					UserId:         rootUser.Id,
+					Key:            value,
+					Status:         TokenStatusEnabled,
+					Name:           "Initial Root Token",
+					CreatedTime:    now,
+					AccessedTime:   now,
+					ExpiredTime:    -1,
+					UnlimitedQuota: true,
+				}
+				if err := tx.Create(&token).Error; err != nil {
+					return errors.New("could not create the relay token configured by INITIAL_ROOT_TOKEN")
+				}
 			}
-			return tx.Create(&token).Error
+			return nil
 		})
 	}
 	return nil
 }
 
-func chooseDB(envName string) (*gorm.DB, error) {
+func chooseDB(envName string, existingOnly bool) (*gorm.DB, error) {
 	dsn := os.Getenv(envName)
 
 	switch {
 	case strings.HasPrefix(dsn, "postgres://"):
-		// Use PostgreSQL
 		return openPostgreSQL(dsn)
 	case dsn != "":
-		// Use MySQL
 		return openMySQL(dsn)
 	default:
-		// Use SQLite
-		return openSQLite()
+		return openSQLite(existingOnly)
 	}
 }
 
@@ -107,142 +113,188 @@ func openMySQL(dsn string) (*gorm.DB, error) {
 	})
 }
 
-func openSQLite() (*gorm.DB, error) {
+func openSQLite(existingOnly bool) (*gorm.DB, error) {
 	logger.SysLog("SQL_DSN not set, using SQLite as database")
 	dsn := fmt.Sprintf("%s?_busy_timeout=%d", common.SQLitePath, common.SQLiteBusyTimeout)
+	if existingOnly {
+		var err error
+		dsn, err = existingSQLiteDSN(common.SQLitePath)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return gorm.Open(sqlite.Open(dsn), &gorm.Config{
 		PrepareStmt: true, // precompile SQL
 	})
 }
 
-func InitDatabases() error {
-	var err error
-	DB, err = chooseDB("SQL_DSN")
-	if err != nil {
-		return fmt.Errorf("open main database: %w", err)
+func existingSQLiteDSN(path string) (string, error) {
+	// SQLITE_PATH is a filename. Do not honor connection options that can
+	// create a database or change its journal/schema at connect time.
+	if path == "" || path == ":memory:" || strings.ContainsAny(path, "?\x00") {
+		return "", errors.New("checked startup requires an existing SQLite filename without connection options")
 	}
-	LOG_DB = DB
-	if os.Getenv("LOG_SQL_DSN") != "" {
-		LOG_DB, err = chooseDB("LOG_SQL_DSN")
+	var uri *url.URL
+	if strings.HasPrefix(path, "file:") {
+		var err error
+		uri, err = url.Parse(path)
 		if err != nil {
-			return fmt.Errorf("open log database: %w", err)
+			return "", err
+		}
+		name := uri.Path
+		if uri.Opaque != "" {
+			name, err = url.PathUnescape(uri.Opaque)
+			if err != nil {
+				return "", err
+			}
+		}
+		if name == "" || name == ":memory:" || strings.ContainsRune(name, 0) {
+			return "", errors.New("checked startup requires an existing SQLite filename")
+		}
+		uri.Fragment = ""
+	} else {
+		absolute, err := filepath.Abs(path)
+		if err != nil {
+			return "", err
+		}
+		absolute = filepath.ToSlash(absolute)
+		if !strings.HasPrefix(absolute, "/") {
+			absolute = "/" + absolute // Windows drive path in a file URI
+		}
+		uri = &url.URL{Scheme: "file", Path: absolute}
+	}
+	uri.RawQuery = url.Values{"mode": {"rw"}, "_busy_timeout": {strconv.Itoa(common.SQLiteBusyTimeout)}}.Encode()
+	return uri.String(), nil
+}
+
+func openDatabasePair(existingOnly bool) (primary, logs *gorm.DB, err error) {
+	primary, err = chooseDB("SQL_DSN", existingOnly)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open main database: %w", err)
+	}
+	logs = primary
+	if os.Getenv("LOG_SQL_DSN") != "" {
+		logs, err = chooseDB("LOG_SQL_DSN", existingOnly)
+		if err != nil {
+			_ = closeDB(primary)
+			return nil, nil, fmt.Errorf("open log database: %w", err)
 		}
 	}
-	common.UsingPostgreSQL = DB.Dialector.Name() == "postgres"
-	common.UsingMySQL = DB.Dialector.Name() == "mysql"
-	common.UsingSQLite = DB.Dialector.Name() == "sqlite"
-	setDBConns(DB)
-	if LOG_DB != DB {
-		setDBConns(LOG_DB)
+	setDBConns(primary)
+	if logs != primary {
+		setDBConns(logs)
 	}
+	return primary, logs, nil
+}
+
+func useDatabases(primary, logs *gorm.DB) {
+	DB, LOG_DB = primary, logs
+	common.UsingPostgreSQL = primary.Dialector.Name() == "postgres"
+	common.UsingMySQL = primary.Dialector.Name() == "mysql"
+	common.UsingSQLite = primary.Dialector.Name() == "sqlite"
+}
+
+func InitDatabases() error {
+	primary, logs, err := openDatabasePair(false)
+	if err != nil {
+		return err
+	}
+	useDatabases(primary, logs)
 	return initDatabaseSchemas()
 }
 
-func initDatabaseSchemas() error {
-	// Do not add empty balance columns to a database whose authoritative
-	// balances are still in quota points. No data migration is supported.
-	if err := rejectLegacyLedger(DB, map[string]string{
-		"users": "quota", "tokens": "remain_quota", "redemptions": "quota", "channels": "used_quota", "logs": "quota",
-	}); err != nil {
-		return fmt.Errorf("main database: %w", err)
+// OpenExistingDatabases checks a candidate or recovery boot without running
+// migrations or seeding users. SQLite opens in mode=rw (no creation); the same
+// connections can be used for writes only once the launcher admits this app.
+func OpenExistingDatabases(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if LOG_DB != DB {
-		if err := rejectLegacyLedger(LOG_DB, map[string]string{"logs": "quota"}); err != nil {
-			return fmt.Errorf("log database: %w", err)
+	primary, logs, err := openDatabasePair(true)
+	if err != nil {
+		return err
+	}
+	if err := checkExistingSchemas(ctx, primary, logs); err != nil {
+		_ = closeDatabasePair(primary, logs)
+		return err
+	}
+	useDatabases(primary, logs)
+	return nil
+}
+
+var (
+	credentialSchema = []any{&User{}, &OAuthAttempt{}}
+	logSchema        = []any{&Log{}, &AuditLog{}}
+	mainSchema       = append([]any{&Channel{}, &ModelGroup{}, &Token{}, &SystemToken{},
+		&RelayCharge{}, &Option{}, &Redemption{}, &Ability{}}, logSchema...)
+)
+
+func checkExistingSchemas(ctx context.Context, primary, logs *gorm.DB) error {
+	if err := checkDatabaseSchema(ctx, primary, credentialSchema, mainSchema); err != nil {
+		return fmt.Errorf("main database schema is incompatible with this version: %w", err)
+	}
+	if logs != primary {
+		if err := checkDatabaseSchema(ctx, logs, logSchema); err != nil {
+			return fmt.Errorf("log database schema is incompatible with this version: %w", err)
 		}
 	}
+	return nil
+}
+
+func checkDatabaseSchema(ctx context.Context, db *gorm.DB, schemas ...[]any) error {
+	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for _, schema := range schemas {
+			for _, item := range schema {
+				if err := checkModelColumns(tx, item); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}, &sql.TxOptions{ReadOnly: true})
+}
+
+func checkModelColumns(tx *gorm.DB, item any) error {
+	stmt := &gorm.Statement{DB: tx}
+	if err := stmt.Parse(item); err != nil {
+		return err
+	}
+	// Use the same names/search path as normal queries. Qualifying each
+	// column prevents SQLite treating an unknown quoted name as a string.
+	table := stmt.Schema.Table
+	columns := make([]string, 0, len(stmt.Schema.DBNames))
+	for _, name := range stmt.Schema.DBNames {
+		columns = append(columns, stmt.Quote(clause.Column{Table: table, Name: name}))
+	}
+	rows, err := tx.Raw("SELECT " + strings.Join(columns, ", ") + " FROM " + stmt.Quote(table) + " WHERE 1 = 0").Rows()
+	if err != nil {
+		return fmt.Errorf("%s: %w", table, err)
+	}
+	// Execute the query even on drivers that only prepare it until Next.
+	rows.Next()
+	return errors.Join(rows.Err(), rows.Close())
+}
+
+func initDatabaseSchemas() error {
 	if !config.IsMasterNode {
 		// Resolve the table as relay queries do, including PostgreSQL's search path.
 		var probe int
 		if err := DB.Raw("SELECT 1 FROM relay_charges WHERE 1 = 0").Scan(&probe).Error; err != nil {
-			return fmt.Errorf("main database: relay_charges table is unavailable; run a master node to migrate the amount schema: %w", err)
+			return fmt.Errorf("main database: relay_charges table is unavailable; start a master node first to create the schema: %w", err)
 		}
 		return nil
 	}
-	if err := migrateDB(); err != nil {
+	if err := credentialDB(DB).AutoMigrate(credentialSchema...); err != nil {
+		// Unique index errors can include the underlying identity values.
+		return errors.New("could not create user and OAuth schema")
+	}
+	if err := DB.AutoMigrate(mainSchema...); err != nil {
 		return fmt.Errorf("create main schema: %w", err)
 	}
 	if LOG_DB != DB {
-		if err := LOG_DB.AutoMigrate(&Log{}, &AuditLog{}); err != nil {
+		if err := LOG_DB.AutoMigrate(logSchema...); err != nil {
 			return fmt.Errorf("create log schema: %w", err)
 		}
-	}
-	return nil
-}
-
-func rejectLegacyLedger(db *gorm.DB, legacyColumns map[string]string) error {
-	if db.Dialector.Name() == "postgres" {
-		// GORM's table discovery only checks CURRENT_SCHEMA(), whereas our table
-		// names can resolve to a later schema in the search path.
-		for table, column := range legacyColumns {
-			var exists bool
-			if err := db.Raw(`SELECT EXISTS (
-				SELECT 1 FROM pg_catalog.pg_attribute
-				WHERE attrelid = pg_catalog.to_regclass(?)
-				  AND pg_catalog.lower(attname::text) = ?
-				  AND attnum > 0 AND NOT attisdropped
-			)`, table, column).Scan(&exists).Error; err != nil {
-				return err
-			}
-			if exists {
-				return legacyLedgerError(table, column)
-			}
-		}
-		return nil
-	}
-
-	migrator := db.Migrator()
-	tables, err := migrator.GetTables()
-	if err != nil {
-		return err
-	}
-	for _, table := range tables {
-		legacy, check := legacyColumns[table]
-		if !check {
-			continue
-		}
-		columns, err := migrator.ColumnTypes(table)
-		if err != nil {
-			return err
-		}
-		for _, column := range columns {
-			if strings.EqualFold(column.Name(), legacy) {
-				return legacyLedgerError(table, legacy)
-			}
-		}
-	}
-	return nil
-}
-
-func legacyLedgerError(table, column string) error {
-	return fmt.Errorf("legacy quota schema detected (%s.%s); configure a new database for the amount ledger", table, column)
-}
-
-func migrateDB() error {
-	var err error
-	if err = DB.AutoMigrate(&Channel{}, &ModelGroup{}); err != nil {
-		return err
-	}
-	if err = DB.AutoMigrate(&Token{}); err != nil {
-		return err
-	}
-	if err = DB.AutoMigrate(&User{}, &SystemToken{}, &RelayCharge{}); err != nil {
-		return err
-	}
-	if err = DB.AutoMigrate(&Option{}); err != nil {
-		return err
-	}
-	if err = DB.AutoMigrate(&Redemption{}); err != nil {
-		return err
-	}
-	if err = DB.AutoMigrate(&Ability{}); err != nil {
-		return err
-	}
-	if err = DB.AutoMigrate(&Log{}, &AuditLog{}); err != nil {
-		return err
-	}
-	if err = DB.AutoMigrate(&Channel{}); err != nil {
-		return err
 	}
 	return nil
 }
@@ -265,20 +317,23 @@ func setDBConns(db *gorm.DB) *sql.DB {
 }
 
 func closeDB(db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
 	sqlDB, err := db.DB()
 	if err != nil {
 		return err
 	}
-	err = sqlDB.Close()
-	return err
+	return sqlDB.Close()
+}
+
+func closeDatabasePair(primary, logs *gorm.DB) error {
+	if logs != primary {
+		return errors.Join(closeDB(logs), closeDB(primary))
+	}
+	return closeDB(primary)
 }
 
 func CloseDB() error {
-	if LOG_DB != DB {
-		err := closeDB(LOG_DB)
-		if err != nil {
-			return err
-		}
-	}
-	return closeDB(DB)
+	return closeDatabasePair(DB, LOG_DB)
 }

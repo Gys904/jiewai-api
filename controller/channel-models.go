@@ -29,9 +29,7 @@ const (
 
 var (
 	errChannelModelInput       = errors.New("请求参数无效。")
-	errChannelModelType        = errors.New("无效的渠道类型。")
 	errChannelModelUnsupported = errors.New("此渠道类型不支持获取上游模型，请手动添加。")
-	errChannelModelURL         = errors.New("请输入不含用户信息、查询参数或片段的有效 HTTP(S) 上游地址。")
 	errChannelModelVersion     = errors.New("Gemini API 版本无效。")
 	errChannelModelSaved       = errors.New("无法读取已保存的渠道。")
 	errChannelModelChanged     = errors.New("渠道类型、上游地址或 API 版本已变更，请输入实际密钥。")
@@ -111,9 +109,6 @@ func resolveChannelModelTarget(input channelModelRequest, loadChannel func(int) 
 				return nil, "", errChannelModelSaved
 			}
 			savedVersion = cfg.APIVersion
-			if savedVersion == "" && saved.Other != nil {
-				savedVersion = *saved.Other
-			}
 			if input.APIVersion == nil {
 				endpoint, err = channelModelEndpoint(input.Type, input.BaseURL, savedVersion)
 				if err != nil {
@@ -143,13 +138,13 @@ func firstChannelModelKey(value string) string {
 }
 
 func channelModelEndpoint(channelType int, baseURL, apiVersion string) (*url.URL, error) {
-	if channelType <= channeltype.Unknown || channelType >= channeltype.Dummy {
-		return nil, errChannelModelType
+	if !channeltype.IsValid(channelType) {
+		return nil, model.ErrInvalidChannelType
 	}
 
 	path := "/v1/models"
 	switch channelType {
-	case channeltype.OpenAI, channeltype.Custom, channeltype.OpenAICompatible, channeltype.GeminiOpenAICompatible,
+	case channeltype.OpenAI, channeltype.OpenAICompatible, channeltype.GeminiOpenAICompatible,
 		channeltype.OpenRouter, channeltype.Mistral, channeltype.Groq, channeltype.SiliconFlow, channeltype.XAI,
 		channeltype.Anthropic:
 	case channeltype.DeepSeek:
@@ -169,14 +164,9 @@ func channelModelEndpoint(channelType int, baseURL, apiVersion string) (*url.URL
 		return nil, errChannelModelUnsupported
 	}
 
-	baseURL = strings.TrimSpace(baseURL)
-	if baseURL == "" {
-		baseURL = channeltype.ChannelBaseURLs[channelType]
-	}
-	base, err := url.Parse(baseURL)
-	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Hostname() == "" ||
-		base.User != nil || base.ForceQuery || base.RawQuery != "" || strings.Contains(baseURL, "#") {
-		return nil, errChannelModelURL
+	base, err := model.ParseChannelBaseURL(channelType, baseURL)
+	if err != nil {
+		return nil, err
 	}
 
 	endpoint := strings.TrimRight(base.String(), "/") + path
@@ -189,7 +179,7 @@ func channelModelEndpoint(channelType int, baseURL, apiVersion string) (*url.URL
 	}
 	parsed, err := url.Parse(endpoint)
 	if err != nil {
-		return nil, errChannelModelURL
+		return nil, model.ErrInvalidChannelBaseURL
 	}
 	return parsed, nil
 }

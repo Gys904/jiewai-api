@@ -27,8 +27,8 @@ func TestChannelModelEndpoints(t *testing.T) {
 		{name: "OpenAI default", channelType: 1, want: "https://api.openai.com/v1/models"},
 		{name: "OpenAI version prefix", channelType: 1, baseURL: "http://upstream.local/gateway/v1/", want: "http://upstream.local/gateway/v1/models"},
 		{name: "OpenAI Cloudflare gateway", channelType: 1, baseURL: "https://gateway.ai.cloudflare.com/v1/account/gateway/openai/", want: "https://gateway.ai.cloudflare.com/v1/account/gateway/openai/models"},
-		{name: "legacy Custom", channelType: 8, baseURL: "http://upstream.local/gateway", want: "http://upstream.local/gateway/v1/models"},
-		{name: "legacy Custom preserves relay style", channelType: 8, baseURL: "http://upstream.local/gateway/v1", want: "http://upstream.local/gateway/v1/v1/models"},
+		{name: "OpenAI appends the API path", channelType: 1, baseURL: "http://upstream.local/gateway", want: "http://upstream.local/gateway/v1/models"},
+		{name: "retired channel type", channelType: 8, baseURL: "http://upstream.local/gateway", wantErr: model.ErrInvalidChannelType},
 		{name: "OpenAI compatible uses exact prefix", channelType: 50, baseURL: "http://upstream.local/compat/", want: "http://upstream.local/compat/models"},
 		{name: "Gemini compatible default", channelType: 51, want: "https://generativelanguage.googleapis.com/v1beta/openai/models"},
 		{name: "Gemini compatible override", channelType: 51, baseURL: "http://upstream.local/compat/", want: "http://upstream.local/compat/models"},
@@ -42,17 +42,17 @@ func TestChannelModelEndpoints(t *testing.T) {
 		{name: "Ollama default", channelType: 30, want: "http://localhost:11434/api/tags"},
 		{name: "SiliconFlow default", channelType: 44, want: "https://api.siliconflow.cn/v1/models"},
 		{name: "xAI default", channelType: 45, want: "https://api.x.ai/v1/models"},
-		{name: "missing custom base", channelType: 50, wantErr: errChannelModelURL},
-		{name: "userinfo", channelType: 1, baseURL: "https://name:password@upstream.local", wantErr: errChannelModelURL},
-		{name: "query", channelType: 1, baseURL: "https://upstream.local?credential=secret", wantErr: errChannelModelURL},
-		{name: "empty query", channelType: 1, baseURL: "https://upstream.local?", wantErr: errChannelModelURL},
-		{name: "empty fragment", channelType: 1, baseURL: "https://upstream.local#", wantErr: errChannelModelURL},
-		{name: "invalid scheme", channelType: 1, baseURL: "file:///models", wantErr: errChannelModelURL},
+		{name: "missing custom base", channelType: 50, wantErr: model.ErrInvalidChannelBaseURL},
+		{name: "userinfo", channelType: 1, baseURL: "https://name:password@upstream.local", wantErr: model.ErrInvalidChannelBaseURL},
+		{name: "query", channelType: 1, baseURL: "https://upstream.local?credential=secret", wantErr: model.ErrInvalidChannelBaseURL},
+		{name: "empty query", channelType: 1, baseURL: "https://upstream.local?", wantErr: model.ErrInvalidChannelBaseURL},
+		{name: "empty fragment", channelType: 1, baseURL: "https://upstream.local#", wantErr: model.ErrInvalidChannelBaseURL},
+		{name: "invalid scheme", channelType: 1, baseURL: "file:///models", wantErr: model.ErrInvalidChannelBaseURL},
 		{name: "invalid version path", channelType: 24, version: "v1beta/models/../other", wantErr: errChannelModelVersion},
 		{name: "Azure manual", channelType: 3, wantErr: errChannelModelUnsupported},
 		{name: "Bedrock manual", channelType: 33, wantErr: errChannelModelUnsupported},
 		{name: "Vertex manual", channelType: 42, wantErr: errChannelModelUnsupported},
-		{name: "invalid type", channelType: channeltype.Dummy, wantErr: errChannelModelType},
+		{name: "invalid type", channelType: channeltype.Dummy, wantErr: model.ErrInvalidChannelType},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			endpoint, err := channelModelEndpoint(tc.channelType, tc.baseURL, tc.version)
@@ -71,11 +71,10 @@ func TestFetchChannelModelsCredentials(t *testing.T) {
 	const draftKey = "fixture-draft-secret"
 	const channelID = 35
 	gateway := "http://upstream.local/gateway"
-	legacyVersion := "v1alpha"
 	saved := &model.Channel{Id: channelID, Type: 1, Key: savedKey}
 	savedGateway := &model.Channel{Id: channelID, Type: 1, Key: savedKey, BaseURL: &gateway}
-	savedGemini := &model.Channel{Id: channelID, Type: 24, Key: savedKey, Config: `{"api_version":"v1"}`, Other: &legacyVersion}
-	savedLegacyGemini := &model.Channel{Id: channelID, Type: 24, Key: savedKey, Other: &legacyVersion}
+	savedGemini := &model.Channel{Id: channelID, Type: 24, Key: savedKey, Config: `{"api_version":"v1"}`}
+	savedGeminiDefault := &model.Channel{Id: channelID, Type: 24, Key: savedKey}
 	for _, tc := range []struct {
 		name              string
 		input             string
@@ -93,11 +92,11 @@ func TestFetchChannelModelsCredentials(t *testing.T) {
 		{name: "cleared address with saved key", input: `{"id":35,"type":1,"base_url":""}`, saved: savedGateway, wantErr: errChannelModelChanged},
 		{name: "edited type with saved key", input: `{"id":35,"type":50,"base_url":"https://api.openai.com/v1"}`, saved: saved, wantErr: errChannelModelChanged},
 		{name: "saved Gemini config", input: `{"id":35,"type":24,"base_url":""}`, saved: savedGemini, endpoint: "https://generativelanguage.googleapis.com/v1/models", authKey: savedKey, gemini: true},
-		{name: "saved Gemini legacy version", input: `{"id":35,"type":24,"base_url":""}`, saved: savedLegacyGemini, endpoint: "https://generativelanguage.googleapis.com/v1alpha/models", authKey: savedKey, gemini: true},
+		{name: "saved Gemini default version", input: `{"id":35,"type":24,"base_url":""}`, saved: savedGeminiDefault, endpoint: "https://generativelanguage.googleapis.com/v1beta/models", authKey: savedKey, gemini: true},
 		{name: "edited Gemini version with saved key", input: `{"id":35,"type":24,"base_url":"","api_version":""}`, saved: savedGemini, wantErr: errChannelModelChanged},
 		{name: "unsupported type", input: `{"id":35,"type":3,"base_url":"http://upstream.local/"}`, wantErr: errChannelModelUnsupported},
-		{name: "invalid type", input: `{"id":35,"type":-1,"base_url":"http://upstream.local/"}`, wantErr: errChannelModelType},
-		{name: "invalid base", input: `{"id":35,"type":1,"base_url":"http://upstream.local/?credential=secret"}`, wantErr: errChannelModelURL},
+		{name: "invalid type", input: `{"id":35,"type":-1,"base_url":"http://upstream.local/"}`, wantErr: model.ErrInvalidChannelType},
+		{name: "invalid base", input: `{"id":35,"type":1,"base_url":"http://upstream.local/?credential=secret"}`, wantErr: model.ErrInvalidChannelBaseURL},
 		{name: "missing draft key", input: `{"type":1,"base_url":""}`, wantErr: errChannelModelKey},
 		{name: "trailing JSON", input: `{"type":1,"key":"` + draftKey + `"} {}`, wantErr: errChannelModelInput},
 		{name: "oversized request", input: `{"type":1,"key":"` + draftKey + `"}` + strings.Repeat(" ", channelModelRequestLimit), wantErr: errChannelModelInput},
@@ -259,6 +258,52 @@ func TestFetchChannelModelsUpstreamErrorsAndLimits(t *testing.T) {
 	}
 }
 
+func TestRefreshChannelBalance(t *testing.T) {
+	db := newAuditTestDB(t, &model.Channel{})
+	oldDB := model.DB
+	model.DB = db
+	t.Cleanup(func() { model.DB = oldDB })
+	baseURL := "https://billing.example.test/gateway/v1/"
+	channel := model.Channel{Type: channeltype.OpenAI, BaseURL: &baseURL, Key: "fixture-balance-key"}
+	if err := db.Create(&channel).Error; err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	setChannelModelTestTransport(t, func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodGet || req.URL.Host != "billing.example.test" || req.Header.Get("Authorization") != "Bearer fixture-balance-key" {
+			t.Fatalf("unexpected balance request: %s %s", req.Method, req.URL)
+		}
+		paths = append(paths, req.URL.Path)
+		switch req.URL.Path {
+		case "/gateway/v1/dashboard/billing/subscription":
+			return channelModelTestReply(http.StatusOK, `{"has_payment_method":true,"hard_limit_usd":7.5}`), nil
+		case "/gateway/v1/dashboard/billing/usage":
+			return channelModelTestReply(http.StatusOK, `{"total_usage":125}`), nil
+		default:
+			t.Fatalf("unexpected balance endpoint: %s", req.URL.Path)
+			return nil, nil
+		}
+	})
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	id := fmt.Sprint(channel.Id)
+	c.Params = gin.Params{{Key: "id", Value: id}}
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/admin/channel/update_balance/"+id, nil)
+	UpdateChannelBalance(c)
+	var response struct {
+		Success bool    `json:"success"`
+		Balance float64 `json:"balance"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || w.Code != http.StatusOK || !response.Success || response.Balance != 6.25 ||
+		!reflect.DeepEqual(paths, []string{"/gateway/v1/dashboard/billing/subscription", "/gateway/v1/dashboard/billing/usage"}) {
+		t.Fatalf("balance response = HTTP %d %s, paths = %v, err = %v", w.Code, w.Body, paths, err)
+	}
+	if saved, err := model.GetChannelById(channel.Id, false); err != nil || saved.Balance != response.Balance || saved.BalanceUpdatedTime == 0 {
+		t.Fatalf("channel balance was not saved: %v", err)
+	}
+}
+
 type channelModelTestTransport func(*http.Request) (*http.Response, error)
 
 func (f channelModelTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -286,7 +331,7 @@ func callChannelModelDiscovery(t *testing.T, body string, load func(int) (*model
 	t.Helper()
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
-	c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", strings.NewReader(body))
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/admin/channel/fetch_models", strings.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
 	c.Request.AddCookie(&http.Cookie{Name: "session", Value: "fixture-admin-session"})
 	var response channelModelTestResponse

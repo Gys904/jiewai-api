@@ -30,7 +30,6 @@ type AuditSnapshot struct {
 	Amount         *money.Amount       `json:"amount,omitempty"`
 	AmountDelta    *money.Amount       `json:"amount_delta,omitempty"`
 	ChannelType    *int                `json:"channel_type,omitempty"`
-	AllowFast      *bool               `json:"allow_fast,omitempty"`
 	Priority       *int64              `json:"priority,omitempty"`
 	Weight         *uint               `json:"weight,omitempty"`
 	Prices         *ModelPriceRates    `json:"prices,omitempty"`

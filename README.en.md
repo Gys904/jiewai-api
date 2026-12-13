@@ -49,17 +49,18 @@ _Access large language models through the standard OpenAI API format._
 16. Supports Cloudflare Turnstile user verification.
 17. Supports user management and multiple user login/registration methods:
     + Email login/registration and password reset via email.
-    + [GitHub OAuth](https://github.com/settings/applications/new).
-    + WeChat Official Account authorization (requires additional deployment of [WeChat Server](https://github.com/songquanpeng/wechat-server)).
+    + GitHub and Google sign-in and account linking. Configure the public site address and each provider's OAuth credentials in the admin settings. Register `/oauth/github` and `/oauth/google` on that origin as the respective callback paths.
 18. Immediate support and encapsulation of other major model APIs as they become available.
 
 ## Version and Upgrades
 
 The root [VERSION](./VERSION) file is the only place to set the Jiewai API version. The Go binary's `--version` output, the production frontend build, and the Dockerfile all use that value.
 
-The Docker workflow will publish a `linux/amd64` image to `ghcr.io/<owner>/<repo>:<version>` only when a pushed `v*.*.*` tag exactly matches `VERSION`. A manual `workflow_dispatch` run builds the image for verification only. The release steps are in the Chinese README under [Version and Upgrades](./README.md#版本与升级).
+The Docker workflow will publish a `linux/amd64` image to `ghcr.io/<owner>/<repo>:<version>` only when a pushed stable `vX.Y.Z` tag exactly matches `VERSION`. A manual `workflow_dispatch` run builds the image for verification only. The release steps are in the Chinese README under [Version and Upgrades](./README.md#版本与升级).
 
-Administrators can check for updates under System settings → Logs and maintenance. Jiewai API reads its release history from [GitHub Releases](https://github.com/Gys904/jiewai-api/releases).
+Publishing the tag builds the image. Publish the corresponding stable [GitHub Release](https://github.com/Gys904/jiewai-api/releases) to attach the binary, checksum, and installation manifest for online upgrades. If upload fails, retry the failed upload job with the original build artifact. Do not overwrite a published package or rebuild it to fill in missing files.
+
+Administrators can check for releases under System settings → Logs and maintenance. The managed `linux/amd64` image installs only a newer stable release whose installation manifest matches the launcher. The service waits for active requests and settlements before restarting. If draining or handoff times out, the current version resumes serving. Trial startup does not migrate the database. Back up and switch images manually for launcher changes, compatibility changes, or schema migrations; automatic rollback restores the program, not the database.
 
 ## Deployment
 
@@ -190,8 +191,6 @@ The channel proxy uses `/v1/jiewai-api/proxy/:channelid/*target`. The response h
     + Example: `SYNC_FREQUENCY=60`
 8. `NODE_TYPE`: When set, specifies the node type. Valid values are `master` and `slave`. If not set, it defaults to `master`.
     + Example: `NODE_TYPE=slave`
-9. `CHANNEL_UPDATE_FREQUENCY`: When set, it periodically updates the channel balances, with the unit in minutes. If not set, no update will happen.
-    + Example: `CHANNEL_UPDATE_FREQUENCY=1440`
 10. `CHANNEL_TEST_FREQUENCY`: When set, it periodically tests the channels, with the unit in minutes. If not set, no test will happen.
     + Example: `CHANNEL_TEST_FREQUENCY=1440`
 11. `POLLING_INTERVAL`: The time interval (in seconds) between requests when updating channel balances and testing channel availability. Default is no interval.
@@ -242,8 +241,8 @@ The channel proxy uses `/v1/jiewai-api/proxy/:channelid/*target`. The response h
     + Double-check that your interface address and API Key are correct.
 6. Why is the page blank after deployment?
     + Check that `/api/status` responds at the deployment address and that the browser loads the frontend assets. If you built the binary manually, verify that the frontend was built first. [Manual deployment](#manual-deployment)
-7. Can I switch an existing quota database to the amount ledger?
-    + No automatic migration or one-click upgrade is supported across this change. Use a new database and keep the old one intact. A separate log database must use the new schema too.
+7. Which database should I use for a first installation?
+    + Start v1.0.0 with an empty database. If you configure a separate log database, it must also be empty on first install. Set `SQLITE_PATH` to a new file for SQLite, or create a new MySQL or PostgreSQL database.
 
 ## Related Projects
 
